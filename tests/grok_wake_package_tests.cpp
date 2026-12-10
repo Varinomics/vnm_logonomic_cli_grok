@@ -3,6 +3,7 @@
 #include <logonomic_cli_addon/launch_preparation.h>
 #include <logonomic_cli_addon/launcher_utilities.h>
 #include <logonomic_cli_addon/session_contracts.h>
+#include <logonomic_cli_addon/session_chat.h>
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
@@ -68,10 +69,13 @@ int main(int argc, char** argv)
         prepare.launch_environment->effective_environment.set("GROK_HOME", addon::Json_value(profile));
         prepare.account_context = addon::Account_context{2, grok::profile_account_key(profile), profile};
         prepare.session_wake.emplace();
+        prepare.session_chat.emplace();
         const auto patch = addon::decode_launch_patch(invoke({"launch-preparation", 3}, "prepare",
             addon::encode_prepare_request(prepare, 3)), &failure, 3);
         check(patch && patch->session_wake && patch->session_wake->available && patch->argv && patch->argv->size() == 6,
             "packaged wake preparation did not bind its indexed helper");
+        check(patch->session_chat && patch->session_chat->available &&
+            patch->session_chat->binding == patch->session_wake->binding, "wake and chat did not share the original native owner");
         check(fs::equivalent(addon::path_from_utf8(patch->argv->front()),
             options.package_directory / "adapter" / fs::path(patch->argv->front()).filename()), "helper escaped package");
         check((*patch->argv)[1] == "--serve" && (*patch->argv)[3] == addon::path_to_utf8(native) &&
@@ -101,6 +105,17 @@ int main(int argc, char** argv)
         target.launch_environment = *prepare.launch_environment;
         target.correlation = {addon::random_nonce_hex()};
         target.binding = patch->session_wake->binding;
+        addon::Session_chat_target chat_target{target.provider_session_id, target.working_directory,
+            target.launcher_argv, target.launch_environment, target.correlation, patch->session_chat->binding};
+        const auto catalog = addon::decode_session_chat_list_result(invoke({"session-chat", 2}, "list",
+            addon::encode_session_chat_list_request({chat_target})), &failure);
+        check(catalog && !catalog->available, "package negotiation invented a resident native conversation");
+        auto chat_only = prepare;
+        chat_only.session_wake.reset();
+        const auto chat_patch = addon::decode_launch_patch(invoke({"launch-preparation", 3}, "prepare",
+            addon::encode_prepare_request(chat_only, 3)), &failure, 3);
+        check(chat_patch && chat_patch->session_chat && chat_patch->session_chat->available && !chat_patch->session_wake,
+            "chat-only offer did not preserve optional wake negotiation");
         const auto readiness = addon::decode_session_wake_readiness(invoke({"session-wake", 1}, "inspect",
             addon::encode_session_wake_inspect_request({target})), &failure);
         check(readiness && !readiness->available, "preparation alone claimed a live native session");
@@ -116,6 +131,7 @@ int main(int argc, char** argv)
         resume.context.account_context = prepare.account_context;
         resume.context.launch_environment = prepare.launch_environment;
         resume.context.session_wake.emplace();
+        resume.context.session_chat.emplace();
         resume.resume_record.set("provider_session_id", addon::Json_value(target.provider_session_id));
         const auto resumed = addon::decode_resume_prepare_result(invoke({"interactive-resume", 2}, addon::k_prepare_resume_operation,
             addon::encode_resume_prepare_request(resume, 2)), &failure, 2);
@@ -124,6 +140,9 @@ int main(int argc, char** argv)
             resumed->process.argv[6] == target.provider_session_id, "exact resume lost prepared wake or native identity");
         check(resumed->patch.session_wake->binding != patch->session_wake->binding,
             "separate native launches reused a private endpoint");
+        check(resumed->patch.session_chat && resumed->patch.session_chat->available &&
+            resumed->patch.session_chat->binding == resumed->patch.session_wake->binding,
+            "resume launch did not prepare chat on the same actual native runtime");
         check(std::find(resumed->patch.set.begin(), resumed->patch.set.end(),
             std::pair<std::string, std::string>{"GROK_LOGONOMIC_WAKE_TOKEN", resumed->process.argv[1]}) != resumed->patch.set.end(),
             "resumed helper did not inherit its exact fresh private endpoint");

@@ -43,9 +43,14 @@ struct Wake_channel_result
     bool request_written = false;
 };
 
+// Used by the shared chat channel to fence only the first nonblocking write
+// against subscription retirement. The remaining exchange keeps its receipt.
+using Wake_dispatch = std::function<bool(const std::function<bool()>&)>;
+
 Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel);
+    const std::function<bool(int)>& wait_for_cancel,
+    const Wake_dispatch& dispatch = {});
 
 inline Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
     logonomic::cli_addon::Invocation_context& context)

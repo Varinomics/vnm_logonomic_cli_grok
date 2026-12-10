@@ -118,5 +118,28 @@
     "wire": "Authenticated root SessionStart binds its transition nonce, native root identity and transcriptPath. The parent actor awaits SubagentStart before persisting subagent_spawned; its hook admits a byte frontier. SessionUpdateEnvelope uses method _x.ai/session/update and params.sessionId with params.update containing snake_case subagent_id, child_session_id, parent_session_id, attempt_id and subagent_type. Matching subagent_finished status completed, failed or cancelled closes only that native attempt. Blockable SubagentStop is not terminal evidence.",
     "scope": "Persistent incremental journal observation through the shared framework filesystem service, including deeper descendants after immutable ancestry joins. Child facts always route to the authenticated root, with no root lifecycle fields or invented session-wide sequence. Existing history, unauthenticated inventory, incomplete rows and retired epochs cannot mint child spans. Observe and consumption cursors remain independent; the final root END page is retained until exact terminal retirement.",
     "boundaries": "Native recording and usable native attempt identities are required. The bounded reader detects observed truncation or changes at its retained byte frontier; it does not claim whole-file integrity or universal physical-object leases. Interactive child visibility does not establish delegated background drainage or atomic native session closure."
+  },
+  "session_chat": {
+    "source_snapshot": "2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8",
+    "contracts": [
+      "crates/codegen/xai-grok-shell/src/leader/server.rs",
+      "crates/codegen/xai-grok-shell/src/agent/handlers/session.rs",
+      "crates/codegen/xai-grok-shell/src/agent/mvp_agent/acp_agent.rs",
+      "crates/codegen/xai-grok-shell/src/session/acp_session_impl/updates.rs",
+      "crates/codegen/xai-grok-shell/src/session/acp_session_impl/prompt_queue.rs",
+      "crates/codegen/xai-grok-shell/src/session/prompt_parser.rs",
+      "crates/codegen/xai-grok-shell/src/session/pending_interaction.rs",
+      "crates/codegen/xai-grok-pager/src/app/dispatch/session/lifecycle.rs",
+      "crates/codegen/xai-grok-tools/src/implementations/grok_build/ask_user_question/types.rs",
+      "crates/codegen/xai-grok-tools/src/implementations/grok_build/exit_plan_mode/types.rs",
+      "crates/codegen/xai-grok-tools/src/mcp_elicitation/types.rs",
+      "crates/codegen/xai-grok-shell/src/session/acp_session_impl/rewind.rs",
+      "crates/codegen/xai-grok-shell/src/extensions/rewind.rs",
+      "crates/codegen/xai-grok-shell/src/session/commands.rs"
+    ],
+    "topology": "Original TUI, private native leader and one owned persistent ACP client. Resident-only list and session/info subscription; no new/load/resume for chat. The sidecar subscription retains selected actors while terminal navigation changes the active view. Ordinary TUI close unregisters an active file; wrapper exit on TUI/leader loss settles the native processes. Arbitrary additional ACP close/resume clients are outside this supported launch.",
+    "wire": "Native event IDs and prompt/tool/request IDs project through Session_chat_channel. Text and advertised image/embedded-resource input use session/prompt; queue acknowledgement establishes admission. Exact reverse-RPC response IDs and pending/resolved guards carry native permission, question, plan and MCP form/URL responses. Reverse responses have no native winner acknowledgement and return uncertain after dispatch. Initial history is a retained event window, not a cold-load or transcript snapshot.",
+    "qualification": "Stock Linux x86_64 1.0.106 (f5c6f2a85b5a) ACP initialize/residency/input/stream/completion observed with a loopback model. The original-TUI + actual packaged-adapter test is grok_chat_stock_runtime_tests; initial execution is pending authorized reviewed Linux CI because local AF_UNIX creation is denied.",
+    "history_editing_limit": "Explicit native rewind persists RewindMarker only; the subscribed observer does not receive that history reset. No-output cancellation emits cancelled without the internal Rewound distinction. The retained live event window therefore does not claim edited-history/rewind parity. A live reset/history revision event or event-triggered read-only snapshot is needed for that parity; no transcript polling or cold-load workaround is used."
   }
 }

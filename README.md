@@ -53,6 +53,11 @@ See [session continuity](docs/session_continuity.md) for the native observation,
 execution-directory and history-inspection contracts, including the boundary for
 selecting a conversation that is already open in Grok.
 
+Optional `session-chat@2` connects the shared chat view to the original native
+Grok runtime through its owned private leader. The [live chat contract](docs/session_chat.md)
+describes explicit resident conversation selection, native streaming and input,
+typed requests, resources, supported launch conditions and qualification limits.
+
 Optional `session-wake@1` prepares an isolated native leader together with the
 original interactive TUI and a persistent ACP control client. A mailbox wake
 checks that the exact native session and working directory remain resident, then

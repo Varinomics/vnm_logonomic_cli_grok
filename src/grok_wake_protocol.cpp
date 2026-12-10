@@ -16,7 +16,8 @@ namespace grok {
 namespace addon = logonomic::cli_addon;
 namespace {
 
-constexpr std::size_t k_record_limit = 1024 * 1024;
+// The same native connection also carries bounded chat media/tool records.
+constexpr std::size_t k_record_limit = 16 * 1024 * 1024;
 constexpr std::size_t k_notification_limit = 4096;
 constexpr std::size_t k_interaction_limit = 4096;
 constexpr const char* k_initialize_id = "logonomic-wake-initialize";
@@ -315,13 +316,16 @@ Wake_exchange Wake_protocol::receive(std::string_view complete_json_line)
     if (complete_json_line.size() > k_record_limit) {
         return fail("native_record_limit");
     }
-    const auto value = json_util::parse(complete_json_line);
+    addon::Json_parse_limits limits;
+    limits.max_bytes = k_record_limit;
+    limits.max_string_bytes = k_record_limit;
+    const auto value = addon::parse_json(complete_json_line, limits, nullptr);
     if (!value || json_util::text(*value, "jsonrpc") != "2.0") {
         return fail("native_record_invalid");
     }
     if (value->find("method")) {
-        // Approval, questions and elicitation belong to the original TUI.
-        // This control client never answers an interactive callback.
+        // Wake only observes attention. Explicit chat responses are handled by
+        // the separate, request-bound chat protocol on this same connection.
         if (value->find("id")) {
             return receive_interaction_request(*value);
         }

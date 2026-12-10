@@ -1,4 +1,5 @@
 #include "grok_wake_transport.h"
+#include "grok_chat_native.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -13,7 +14,7 @@
 
 namespace grok {
 namespace {
-constexpr std::size_t k_request_limit = 65536;
+constexpr std::size_t k_request_limit = k_chat_transport_bytes;
 using Clock = std::chrono::steady_clock;
 
 struct Handle
@@ -277,7 +278,7 @@ Handle create_owned_pipe(const std::wstring& name, DWORD access, DWORD mode)
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
     Handle pipe(CreateNamedPipeW(name.c_str(), access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
         mode | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, k_request_limit, k_request_limit, 0, &attributes));
+        1, 65536, 65536, 0, &attributes));
     LocalFree(security);
     return pipe;
 }
@@ -422,17 +423,15 @@ public:
             for (DWORD i = 0; i < completed->count; ++i) {
                 const auto ch = m_control_read.data()[i];
                 if (ch == '\n') {
-                    if (!m_dropping_line) {
-                        result.control_lines.push_back(std::move(m_pending_output));
-                    }
+                    result.control_lines.push_back(std::move(m_pending_output));
                     m_pending_output.clear();
-                    m_dropping_line = false;
                 }
-                else if (!m_dropping_line) {
+                else {
                     m_pending_output += ch;
-                    if (m_pending_output.size() > 1024 * 1024) {
+                    if (m_pending_output.size() > k_request_limit) {
                         m_pending_output.clear();
-                        m_dropping_line = true;
+                        close_control(result);
+                        return result;
                     }
                 }
             }
@@ -446,7 +445,7 @@ public:
 
     void reply(std::string_view bytes) override
     {
-        if (!m_connected || m_client_write.active()) {
+        if (!m_connected || m_client_write.active() || bytes.size() > k_request_limit) {
             return;
         }
         m_reply_size = bytes.size();
@@ -523,7 +522,6 @@ private:
     bool m_connected = false;
     bool m_received = false;
     bool m_closed = false;
-    bool m_dropping_line = false;
     bool m_wait_failed = false;
     std::size_t m_reply_size = 0;
     std::size_t m_queued_bytes = 0;
@@ -575,7 +573,7 @@ std::unique_ptr<Wake_runtime> start_wake_runtime(const std::string& token, const
 }
 
 Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch)
 {
     Wake_channel_result result;
     const auto name = pipe_name(token);
@@ -583,25 +581,33 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
     Handle pipe;
     const auto deadline = Clock::now() + std::chrono::seconds(6);
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
-        pipe.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+        pipe.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
         if (pipe) break;
         if (GetLastError() != ERROR_PIPE_BUSY) return result;
         wait_for_cancel(10);
     }
     if (!pipe || wait_for_cancel(0)) return result;
-    DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    DWORD mode = PIPE_READMODE_MESSAGE;
     if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr)) return result;
-    DWORD count = 0;
-    result.request_written = true;
-    if (!WriteFile(pipe.value, request.data(), static_cast<DWORD>(request.size()), &count, nullptr) || count != request.size()) return result;
+    Pipe_operation operation;
+    if (!operation.valid()) return result;
+    std::optional<io_result_t> written;
+    const auto write = [&] {
+        operation.write(pipe.value, request);
+        written = operation.take();
+        result.request_written = !written || written->count > 0;
+        return result.request_written;
+    };
+    if (!(dispatch ? dispatch(write) : write())) return result;
+    while (!written && Clock::now() < deadline && !wait_for_cancel(0)) {
+        written = operation.take();
+        if (!written) wait_for_cancel(10);
+    }
+    if (!written || written->error != ERROR_SUCCESS || written->count != request.size()) return result;
+    operation.read(pipe.value, k_request_limit);
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
-        DWORD available = 0;
-        if (!PeekNamedPipe(pipe.value, nullptr, 0, nullptr, &available, nullptr)) return result;
-        if (available) {
-            std::string response(k_request_limit, '\0');
-            if (!ReadFile(pipe.value, response.data(), static_cast<DWORD>(response.size()), &count, nullptr)) return result;
-            response.resize(count);
-            result.response = std::move(response);
+        if (const auto read = operation.take()) {
+            if (read->error == ERROR_SUCCESS) result.response = std::string(operation.data(), read->count);
             return result;
         }
         wait_for_cancel(10);

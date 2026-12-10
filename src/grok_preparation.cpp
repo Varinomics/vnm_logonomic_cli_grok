@@ -563,7 +563,7 @@ void prepare_resume(addon::Invocation_context& context)
     result.patch.set.emplace_back("GROK_HOME", scope->home);
     result.patch.profile_storage = request->context.profile_storage;
     result.patch.account_context = request->context.account_context;
-    if (request->context.session_wake) {
+    if (request->context.session_wake || request->context.session_chat) {
         auto launch = result.patch;
         launch.argv = *argv;
         auto wake_arguments = command.prefix_arguments;
@@ -573,9 +573,12 @@ void prepare_resume(addon::Invocation_context& context)
             environment.emplace_back(member.name, member.value.as_string());
         const auto help = run_probe({argv->front(), "--help"}, environment,
             request->context.working_directory, 3000, context);
-        prepare_wake(launch, wake_arguments, help ? help->output : std::string{});
+        prepare_wake(launch, wake_arguments, help ? help->output : std::string{},
+            request->context.session_wake.has_value(), request->context.session_chat.has_value());
         result.patch.session_wake = launch.session_wake;
-        if (launch.session_wake && launch.session_wake->available) {
+        result.patch.session_chat = launch.session_chat;
+        if ((launch.session_wake && launch.session_wake->available) ||
+            (launch.session_chat && launch.session_chat->available)) {
             result.patch.set = std::move(launch.set);
 #ifdef _WIN32
             result.process.executable = "adapter/grok_session_bridge.exe";
@@ -662,6 +665,8 @@ void handle_preparation(addon::Invocation_context& context)
     if (!interactive) {
         if (request->session_wake) patch.session_wake = addon::Session_wake_preparation{
             false, addon::Json_value::object(), "native_interactive_launch_unavailable"};
+        if (request->session_chat) patch.session_chat = addon::Session_chat_preparation{
+            false, addon::Json_value::object(), "native_interactive_launch_unavailable"};
         patch.disposition = addon::Launch_disposition{false, false, false};
         context.succeed(addon::encode_launch_patch(patch, 3)); return;
     }
@@ -713,7 +718,8 @@ void handle_preparation(addon::Invocation_context& context)
     patch.set.emplace_back("GROK_HOME", *profile);
     patch.apply_managed_configuration = true;
     patch.disposition = addon::Launch_disposition{true, true, true};
-    if (request->session_wake) prepare_wake(patch, command->prefix_arguments, help->output);
+    if (request->session_wake || request->session_chat) prepare_wake(patch, command->prefix_arguments, help->output,
+        request->session_wake.has_value(), request->session_chat.has_value());
     if (request->initial_prompt) {
         // Wake preparation can replace the native invocation with its bridge;
         // both paths forward the trailing native arguments without a shell.

@@ -48,6 +48,9 @@ endfunction()
 add_library(grok_provider STATIC
     src/grok_accounts.cpp
     src/grok_acp.cpp
+    src/grok_chat.cpp
+    src/grok_chat_native.cpp
+    src/grok_chat_projection.cpp
     src/grok_launcher.cpp
     src/grok_launcher_approval.cpp
     src/grok_configuration.cpp
@@ -152,6 +155,17 @@ foreach(test_name IN ITEMS
     add_test(NAME ${test_name} COMMAND ${test_name})
     set_tests_properties(${test_name} PROPERTIES TIMEOUT 120)
 endforeach()
+add_executable(grok_chat_tests tests/grok_chat_tests.cpp)
+target_link_libraries(grok_chat_tests PRIVATE grok_provider)
+grok_target(grok_chat_tests)
+add_test(NAME grok_chat_tests COMMAND grok_chat_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/pending_interactions.jsonl")
+set_tests_properties(grok_chat_tests PROPERTIES TIMEOUT 30)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test(NAME grok_chat_stock_runtime_tests COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/grok_chat_stock_runtime.py"
+        --package "${GROK_PACKAGE_DIRECTORY}" --evidence "${CMAKE_CURRENT_BINARY_DIR}/grok-chat-stock-runtime")
+    set_tests_properties(grok_chat_stock_runtime_tests PROPERTIES TIMEOUT 420 SKIP_RETURN_CODE 77)
+endif()
 target_compile_definitions(grok_runtime_tests PRIVATE
     GROK_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 if(MINGW)

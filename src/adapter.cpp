@@ -1,4 +1,5 @@
 #include "grok_accounts.h"
+#include "grok_chat.h"
 #include "grok_configuration.h"
 #include "grok_launcher.h"
 #include "grok_launcher_approval.h"
@@ -33,7 +34,7 @@ void discovery(addon::Invocation_context& context)
     }
     else context.reject_unknown_operation();
 }
-void invoke(addon::Invocation_context& context, grok::Lifecycle_observer& observer)
+void invoke(addon::Invocation_context& context, grok::Lifecycle_observer& observer, grok::Chat_provider& chat)
 {
     try {
         const auto& capability = context.request().capability.capability_id;
@@ -53,6 +54,7 @@ void invoke(addon::Invocation_context& context, grok::Lifecycle_observer& observ
             observer.handle(context);
         }
         else if (capability == "session-wake") grok::handle_wake(context);
+        else if (capability == addon::k_session_chat_capability_id) chat.handle(context);
         else if (capability == "profile-storage" && context.request().operation == "acknowledge") {
             addon::acknowledge_profile_storage(context);
         }
@@ -80,11 +82,13 @@ int main()
         {"execution-context", 1}, {"structured-session", 3}, {"delegated-session", 3},
         {addon::k_delegated_model_selection_capability_id, addon::k_delegated_model_selection_version},
         {"session-wake", 1},
+        {addon::k_session_chat_capability_id, addon::k_session_chat_version},
         {addon::k_attention_kind_capability_id, addon::k_attention_kind_version},
     };
     const auto observation_service = std::make_shared<vnm::filesystem_observation::Service>();
     grok::Lifecycle_observer observer(observation_service, {});
+    grok::Chat_provider chat;
     addon::Adapter_runtime runtime(std::move(options));
-    runtime.set_invoke_handler([&](auto& context) { invoke(context, observer); });
+    runtime.set_invoke_handler([&](auto& context) { invoke(context, observer, chat); });
     return runtime.run();
 }

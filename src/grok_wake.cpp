@@ -32,12 +32,18 @@ bool wake_compatible_arguments(const std::vector<std::string>& arguments)
     return true;
 }
 
-void prepare_wake(addon::Launch_patch& patch, const std::vector<std::string>& arguments, std::string_view native_help)
+void prepare_wake(addon::Launch_patch& patch, const std::vector<std::string>& arguments, std::string_view native_help,
+    bool offer_wake, bool offer_chat)
 {
     addon::Session_wake_preparation preparation;
     preparation.reason = "native_leader_launch_options_unavailable";
+    const auto publish = [&] {
+        if (offer_wake) patch.session_wake = preparation;
+        if (offer_chat) patch.session_chat = addon::Session_chat_preparation{
+            preparation.available, preparation.binding, preparation.reason};
+    };
     if (!wake_compatible_arguments(arguments)) {
-        patch.session_wake = std::move(preparation);
+        publish();
         return;
     }
     const auto bridge = session_bridge_path();
@@ -63,7 +69,7 @@ void prepare_wake(addon::Launch_patch& patch, const std::vector<std::string>& ar
         preparation.reason.clear();
         preparation.binding = json_util::object({{"transport", Json("grok-private-leader-v1")}, {"token", Json(token)}});
     }
-    patch.session_wake = std::move(preparation);
+    publish();
 }
 
 void handle_wake(addon::Invocation_context& context)

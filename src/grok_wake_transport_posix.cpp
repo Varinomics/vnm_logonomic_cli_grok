@@ -1,4 +1,5 @@
 #include "grok_wake_transport.h"
+#include "grok_chat_native.h"
 
 #if defined(__linux__) || defined(__APPLE__)
 
@@ -37,8 +38,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t k_max_message_bytes = 65536;
-constexpr std::size_t k_max_native_line_bytes = 1024 * 1024;
+constexpr std::size_t k_max_message_bytes = k_chat_transport_bytes;
+constexpr std::size_t k_max_native_line_bytes = k_chat_transport_bytes;
 
 class Descriptor
 {
@@ -376,7 +377,7 @@ private:
     {
         std::array<char, 4096> buffer{};
         std::size_t read_bytes = 0;
-        while (m_control_channel.get() >= 0 && read_bytes < k_max_message_bytes) {
+        while (m_control_channel.get() >= 0 && read_bytes < 128 * 1024) {
             const ssize_t count = ::recv(m_control_channel.get(), buffer.data(), buffer.size(), 0);
             if (count > 0) {
                 read_bytes += static_cast<std::size_t>(count);
@@ -384,19 +385,16 @@ private:
                 while (!incoming.empty()) {
                     const auto newline = incoming.find('\n');
                     const auto fragment = incoming.substr(0, newline);
-                    if (!m_discard_control_line) {
-                        if (m_control_buffer.size() + fragment.size() > k_max_native_line_bytes) {
-                            m_control_buffer.clear();
-                            m_discard_control_line = true;
-                        }
-                        else {
-                            m_control_buffer.append(fragment);
-                        }
+                    if (m_control_buffer.size() + fragment.size() > k_max_native_line_bytes) {
+                        m_control_buffer.clear();
+                        m_control_channel.reset();
+                        result.control_closed = true;
+                        return;
                     }
+                    m_control_buffer.append(fragment);
                     if (newline == std::string_view::npos) break;
-                    if (!m_discard_control_line) result.control_lines.push_back(std::move(m_control_buffer));
+                    result.control_lines.push_back(std::move(m_control_buffer));
                     m_control_buffer.clear();
-                    m_discard_control_line = false;
                     incoming.remove_prefix(newline + 1);
                 }
             }
@@ -472,7 +470,6 @@ private:
     bool m_native_admitted = false;
     bool m_start_failed = false;
     std::string m_control_buffer;
-    bool m_discard_control_line = false;
     std::string m_request;
     bool m_request_delivered = false;
     Clock::time_point m_client_deadline;
@@ -516,7 +513,7 @@ int run_standalone_native(const std::vector<std::string>& native_argv)
 
 Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch)
 {
     Wake_channel_result result;
     if (!valid_token(token) || request.size() >= k_max_message_bytes || wait_for_cancel(0)) return result;
@@ -535,14 +532,22 @@ Wake_channel_result exchange_wake_request(
     std::size_t offset = 0;
     std::string response;
     const auto deadline = Clock::now() + std::chrono::seconds(6);
-    std::array<char, 4096> buffer{};
+    std::array<char, 65536> buffer{};
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
         if (offset < message.size()) {
-            const ssize_t count = send_socket(
-                channel.get(), message.data() + offset, message.size() - offset);
+            ssize_t count = 0;
+            const auto write = [&] {
+                count = send_socket(channel.get(), message.data() + offset, message.size() - offset);
+                if (count > 0) result.request_written = true;
+                return count > 0;
+            };
+            if (!offset && dispatch) {
+                if (!dispatch(write)) return result;
+            }
+            else (void)write();
             if (count > 0) {
-                result.request_written = true;
                 offset += static_cast<std::size_t>(count);
+                continue;
             }
             else
             if (count < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
@@ -559,6 +564,7 @@ Wake_channel_result exchange_wake_request(
                     if (newline + 1 == response.size()) result.response = response.substr(0, newline);
                     return result;
                 }
+                continue;
             }
             else
             if (count == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {

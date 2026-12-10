@@ -1,4 +1,5 @@
 #include "grok_wake_protocol.h"
+#include "grok_chat_native.h"
 #include "grok_wake_transport.h"
 #include "grok_wake_identity.h"
 #include "grok_wake_termination.h"
@@ -58,6 +59,7 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
         return run_standalone_native(native_argv);
     }
     Wake_protocol protocol;
+    Chat_native chat(token);
     Wake_session_identity identity;
     const auto helper_environment = addon::read_helper_environment(nullptr);
     std::optional<Request> request;
@@ -107,13 +109,17 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
                 consume_results(protocol.transport_closed("native_control_write_failed"));
         }
     };
-    if (!runtime->write_control(protocol.initialize())) protocol.transport_closed("native_initialize_write_failed");
+    if (!runtime->write_control(protocol.initialize())) {
+        protocol.transport_closed("native_initialize_write_failed");
+        chat.close("native_initialize_write_failed");
+    }
     for (;;) {
         if (Wake_termination::requested()) {
             return 125;
         }
         const auto events = runtime->poll();
         if (events.exit_code) return *events.exit_code;
+        if (events.request_disconnected) chat.abandon();
         if (events.request_disconnected && request) {
             // Once a caller leaves, do not turn a late resident lookup into a
             // fresh submission. A partially written prompt remains uncertain;
@@ -121,13 +127,23 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
             consume_results(protocol.abandon_request("native_request_cancelled"));
             request.reset();
         }
-        for (const auto& line : events.control_lines) send(protocol.receive(line));
-        if (events.control_closed) consume_results(protocol.transport_closed("native_control_closed"));
+        for (const auto& line : events.control_lines) {
+            chat.receive(line);
+            send(protocol.receive(line));
+        }
+        if (events.control_closed) {
+            consume_results(protocol.transport_closed("native_control_closed"));
+            chat.close("native_control_closed");
+        }
         if (events.request) {
-            const auto envelope = json_util::parse(*events.request);
+            addon::Json_parse_limits limits;
+            limits.max_bytes = k_chat_transport_bytes;
+            limits.max_string_bytes = k_chat_transport_bytes;
+            const auto envelope = addon::parse_json(*events.request, limits, nullptr);
             const auto operation = envelope ? json_util::text(*envelope, "operation") : std::string{};
             const bool notify = operation == "notify";
-            if (envelope && operation == "observe" && json_util::text(*envelope, "token") == token) {
+            if (envelope && operation.starts_with("chat-")) chat.request(*envelope);
+            else if (envelope && operation == "observe" && json_util::text(*envelope, "token") == token) {
                 const auto before = identity.session_id();
                 const auto previous_nonce = identity.transition_nonce();
                 identity.observe(json_util::member(*envelope, "event"), json_util::text(*envelope, "transition_nonce"));
@@ -194,7 +210,15 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
                 }
             }
         }
-        runtime->wait(request ? std::optional(request->deadline) : std::nullopt);
+        chat.tick();
+        const auto write = chat.take_write();
+        if (!write.empty() && !runtime->write_control(write)) {
+            chat.close("native_control_write_failed");
+            consume_results(protocol.transport_closed("native_control_write_failed"));
+        }
+        if (const auto result = chat.take_reply()) reply(*result);
+        runtime->wait(chat.pending() ? std::optional(Clock::now() + std::chrono::milliseconds(10)) :
+            request ? std::optional(request->deadline) : std::nullopt);
     }
 }
 } // namespace grok

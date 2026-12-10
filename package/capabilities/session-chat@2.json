@@ -1,0 +1,5 @@
+{
+  "capability_id": "session-chat",
+  "version": 2,
+  "payload": {"environment_names": []}
+}
