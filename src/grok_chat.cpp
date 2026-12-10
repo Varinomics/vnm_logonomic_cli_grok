@@ -181,11 +181,13 @@ private:
         limits.max_string_bytes = k_chat_transport_bytes;
         result.value = addon::parse_json(*response.response, limits, nullptr);
         if (!result.value || !result.value->is_object()) {
-            invalidate("native_chat_response_invalid"); result.value.reset(); return result;
+            invalidate("native_chat_response_invalid");
+            return {std::nullopt, response.request_written};
         }
         const auto instance = j::text(*result.value, "native_instance");
         if ((!m_instance.empty() && instance != m_instance) || instance.size() > 256) {
-            invalidate("native_chat_instance_changed"); result.value.reset(); return result;
+            invalidate("native_chat_instance_changed");
+            return {std::nullopt, response.request_written};
         }
         if (!instance.empty()) m_instance = instance;
         result.value->erase("native_instance");
