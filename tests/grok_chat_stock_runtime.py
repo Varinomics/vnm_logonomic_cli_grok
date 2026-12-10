@@ -77,7 +77,8 @@ def stock_runtime(directory):
 class Adapter:
     def __init__(self, package, directory):
         self.log = (directory / "adapter-frames.jsonl").open("w")
-        self.errors = (directory / "adapter-stderr.txt").open("w")
+        self.errors_path = directory / "adapter-stderr.txt"
+        self.errors = self.errors_path.open("w")
         self.process = subprocess.Popen([str(package / "adapter/grok_adapter")], stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.errors, text=True)
         self.frames = queue.Queue()
@@ -93,7 +94,8 @@ class Adapter:
                 self.frames.put(value)
             self.frames.put({"type": "eof"})
 
-        threading.Thread(target=read, daemon=True).start()
+        self.reader = threading.Thread(target=read, daemon=True)
+        self.reader.start()
         self.send({"type": "hello", "core_protocol_generations": [1], "package_id": "logonomic.cli.grok",
                    "generation_digest": "a" * 64, "generation_nonce": nonce(),
                    "limits": {"max_frame_bytes": 4194304, "max_json_depth": 32,
@@ -112,7 +114,7 @@ class Adapter:
 
     def begin(self, operation, payload, capability="session-chat", version=2, deadline=65000):
         self.next_id += 1
-        identity = "native-test-" + str(self.next_id)
+        identity = "r" + str(self.next_id)
         self.send({"type": "invoke", "request_id": identity, "capability_id": capability, "version": version,
                    "operation": operation, "payload": payload, "deadline_ms": deadline})
         return identity
@@ -121,7 +123,16 @@ class Adapter:
         deadline = time.monotonic() + timeout
         while identity not in self.pending:
             frame = self.frames.get(timeout=max(0.01, deadline - time.monotonic()))
-            require(frame["type"] != "eof", "packaged adapter exited")
+            if frame["type"] == "eof":
+                try:
+                    status = self.process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    status = self.process.poll()
+                with self.errors_path.open("rb") as errors:
+                    errors.seek(0, os.SEEK_END)
+                    errors.seek(max(0, errors.tell() - 16384))
+                    diagnostic = errors.read(16384).decode("utf-8", errors="replace")
+                raise AssertionError(f"packaged adapter closed output (status {status}): {diagnostic}")
             if frame["type"] == "result":
                 self.pending[frame["request_id"]] = frame
         frame = self.pending.pop(identity)
@@ -135,13 +146,21 @@ class Adapter:
 
     def close(self):
         if self.process.poll() is None:
-            self.send({"type": "shutdown", "grace_ms": 5000})
-            self.process.stdin.close()
             try:
-                self.process.wait(timeout=7)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
+                self.send({"type": "shutdown", "grace_ms": 5000})
+            except BrokenPipeError:
+                pass
+        try:
+            self.process.stdin.close()
+        except BrokenPipeError:
+            pass
+        try:
+            self.process.wait(timeout=7)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        self.reader.join(timeout=5)
+        self.process.stdout.close()
         self.errors.close()
         self.log.close()
 
@@ -301,7 +320,7 @@ def main():
             "session_chat": {"version": 2}}, capability="launch-preparation", version=3)
         require(patch["session_chat"]["available"], "stock runtime did not prepare chat")
         require("session_wake" not in patch, "chat-only preparation invented a wake offer")
-        require(Path(patch["argv"][0]).resolve() == (args.package / "adapter/grok_session_bridge").resolve(),
+        require(Path(patch["argv"][0]).resolve() == (args.package / "helpers/grok_session_bridge").resolve(),
                 "launch did not use shipped original-runtime owner")
         for key in patch["environment"]["unset"]:
             environment.pop(key, None)

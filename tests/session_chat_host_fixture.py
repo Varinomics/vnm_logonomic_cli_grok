@@ -112,7 +112,7 @@ def main():
         "switch_input": "/new", "selection_after_switch": "retain", "discovery_after_switch": "replacement"}
     original = str(uuid.uuid5(uuid.NAMESPACE_URL, options.fixture_id + "/original"))
     destination = str(uuid.uuid5(uuid.NAMESPACE_URL, options.fixture_id + "/destination"))
-    bridge = (options.package_directory / "adapter/grok_session_bridge").resolve(strict=True)
+    bridge = (options.package_directory / "helpers/grok_session_bridge").resolve(strict=True)
     bridge_sha256 = hashlib.sha256(bridge.read_bytes()).hexdigest()
     configuration = {"fixture_id": options.fixture_id, "root": str(root), "expected": expected,
         "original": original, "destination": destination, "bridge": str(bridge), "bridge_sha256": bridge_sha256}

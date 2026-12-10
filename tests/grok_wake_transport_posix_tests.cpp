@@ -423,8 +423,8 @@ int main(int argc, char** argv)
         require(::sigprocmask(SIG_UNBLOCK, &signals, nullptr) == 0, "SIGPIPE is unblocked");
         const auto executable = fs::canonical(argv[0]).string();
         require(grok::session_bridge_path() ==
-            (fs::path(executable).parent_path() / "grok_session_bridge").string(),
-            "session bridge resolves beside the original package executable");
+            (fs::path(executable).parent_path().parent_path() / "helpers" / "grok_session_bridge").string(),
+            "session bridge resolves in the package helpers directory beside adapter");
         transport_contract(executable);
         uncertain_delivery_contract(executable);
         unavailable_and_exit_contract(executable);

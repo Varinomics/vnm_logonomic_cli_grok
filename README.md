@@ -221,8 +221,8 @@ Set `GROK_OBSERVATION_SOURCE` for a local checkout. Otherwise the build uses
 an installed package or fetches the library's `master` branch. The shared SDK package recipe
 deploys each program's complete native runtime closure, including QtCore and the
 quota helper's HTTP libraries, with notices and exact runtime provenance.
-All five programs reside in `adapter/` and share one runtime copy. Managed hooks
-and helper proposals resolve those indexed program paths; the host's
+The adapter resides in `adapter/`; the four helper programs reside in `helpers/`.
+Managed hooks and helper proposals resolve those indexed program paths; the host's
 `LOGONOMIC_PROVIDER_HELPERS_DIR` environment contract is unchanged.
 `GROK_QTBASE_SOURCE` selects the matching qtbase notice source.
 `GROK_RUNTIME_NOTICES_DIRECTORY` supplies additional runtime notices named

@@ -255,7 +255,7 @@ add_executable(grok_fake_vnmctl tests/grok_fake_vnmctl.cpp)
 grok_target(grok_fake_vnmctl)
 add_dependencies(grok_fake_vnmctl grok_package)
 add_test(NAME grok_helper_gate_tests COMMAND "${CMAKE_COMMAND}"
-    "-DHELPER=${GROK_PACKAGE_DIRECTORY}/adapter/grok_helper${CMAKE_EXECUTABLE_SUFFIX}"
+    "-DHELPER=${GROK_PACKAGE_DIRECTORY}/helpers/grok_helper${CMAKE_EXECUTABLE_SUFFIX}"
     "-DCONFIGURATION=$<TARGET_FILE:grok_runtime_tests>"
     "-DVNMCTL=$<TARGET_FILE:grok_fake_vnmctl>"
     "-DWORK_DIRECTORY=${CMAKE_CURRENT_BINARY_DIR}/helper-gate-fixture"
