@@ -59,7 +59,7 @@ Json content_chunk(std::string id, Json content, const char* kind = "agent_messa
     return event("session/update", j::object({{"sessionId", Json("native-session")},
         {"_meta", j::object({{"eventId", Json(std::move(id))}, {"promptId", Json(turn)}})},
         {"update", j::object({{"sessionUpdate", Json(kind)},
-            {"content", std::move(content)}})}));
+            {"content", std::move(content)}})}}));
 }
 
 Json chunk(std::string id, std::string text, const char* kind = "agent_message_chunk", const char* turn = "turn-one")
