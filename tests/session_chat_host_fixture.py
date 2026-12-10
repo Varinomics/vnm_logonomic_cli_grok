@@ -135,8 +135,9 @@ def main():
         rows = records()
         starts = [row for row in rows if row["event"] == "start"]
         require(sorted(row["role"] for row in starts) == ["control", "leader", "tui"], "Native owned launch roles were not exact")
-        require(len({row["parent_pid"] for row in starts}) == 1 and
-                all(row["parent_sha256"] == bridge_sha256 and row["parent_executable"] == str(bridge) for row in starts),
+        custody_paths = {row["parent_executable"] for row in starts}
+        require(len({(row["parent_pid"], row["parent_start_ticks"]) for row in starts}) == 1 and
+                len(custody_paths) == 1 and all(row["parent_sha256"] == bridge_sha256 for row in starts),
                 "Native fixture did not run under the actual packaged session bridge")
         endpoints = {row["leader_socket"] for row in starts}
         require(len(endpoints) == 1, "Native roles did not share the original owned leader")
@@ -183,7 +184,8 @@ def main():
         return {"proof_kind": "native-api-fixture", "rich_input_count": len(rich), "terminal_input_count": len(terminal),
             "navigation_count": len(navigation), "original_conversation": original, "destination_conversation": destination,
             "destination_rich_inputs": 0, "selection_after_switch": "retain", "discovery_after_switch": "replacement",
-            "packaged_bridge": str(bridge), "packaged_bridge_sha256": bridge_sha256,
+            "packaged_bridge": next(iter(custody_paths)), "packaged_bridge_sha256": bridge_sha256,
+            "installed_bridge": str(bridge),
             "compiler_evidence": str(root / "compiler.json"), "event_count": len(rows),
             "native_processes": [{key: row[key] for key in ("role", "pid", "start_ticks")} for row in owned_processes(rows)]}
 

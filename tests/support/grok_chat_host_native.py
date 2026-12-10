@@ -1,6 +1,6 @@
 """Test-only Grok leader, ACP client and original TUI API stand-ins.
 
-The real installed session bridge starts and owns all three roles. Their local
+The actual packaged session bridge starts and owns all three roles. Their local
 fixture socket is not claimed to implement Grok's internal leader wire format;
 the provider-visible ACP methods/events and original PTY inputs are the oracle.
 """
@@ -48,12 +48,18 @@ class Trace:
         self.role, self.count = role, 0
         self.path = ROOT / f"{role}-events.jsonl"
         parent = os.getppid()
-        executable = Path(f"/proc/{parent}/exe").resolve(strict=True)
-        digest = hashlib.sha256(executable.read_bytes()).hexdigest()
-        require(executable == Path(CONFIG["bridge"]) and digest == CONFIG["bridge_sha256"],
+        parent_started = start_ticks(parent)
+        parent_image = Path(f"/proc/{parent}/exe")
+        executable = parent_image.resolve(strict=True)
+        # The host runs its immutable generation copy. Verify the loaded image
+        # through procfs against independently captured installed-package bytes.
+        digest = hashlib.sha256(parent_image.read_bytes()).hexdigest()
+        require(digest == CONFIG["bridge_sha256"],
                 "Native fixture must be started by the actual packaged bridge")
+        require(os.getppid() == parent and start_ticks(parent) == parent_started,
+                "Native fixture parent changed during bridge custody verification")
         self.write("start", pid=os.getpid(), start_ticks=start_ticks(os.getpid()), argv=arguments,
-                   parent_pid=parent, parent_start_ticks=start_ticks(parent), parent_executable=str(executable),
+                   parent_pid=parent, parent_start_ticks=parent_started, parent_executable=str(executable),
                    parent_sha256=digest, leader_socket=str(endpoint), stdin_tty=os.isatty(0), stdout_tty=os.isatty(1))
 
     def write(self, event, **value):
