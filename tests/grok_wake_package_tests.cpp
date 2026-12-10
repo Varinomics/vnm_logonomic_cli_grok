@@ -44,6 +44,15 @@ int main(int argc, char** argv)
         addon::Host_simulator host(options, nullptr);
         addon::Contract_failure failure;
         check(host.start(&failure), "package start: " + failure.reason_code + " " + failure.detail);
+        const auto* package = host.package();
+        check(package != nullptr, "validated package metadata missing");
+        const auto chat_sidecar = std::find_if(package->sidecars.begin(), package->sidecars.end(), [](const auto& sidecar) {
+            return sidecar.capability_id == "session-chat" && sidecar.version == 2;
+        });
+        check(chat_sidecar != package->sidecars.end(), "packaged chat sidecar missing");
+        const auto chat_declaration = addon::decode_session_chat_declaration(chat_sidecar->payload, &failure);
+        check(chat_declaration.has_value(), "packaged chat declaration rejected: " + failure.reason_code + " " + failure.detail);
+        check(chat_declaration->environment_names.empty(), "chat binding unexpectedly requests launcher environment");
         const auto invoke = [&](const addon::Capability_pair& capability, std::string operation, addon::Json_value payload) {
             const auto label = capability.capability_id + "/" + operation;
             const auto id = host.invoke(capability, std::move(operation), std::move(payload), 5000);

@@ -400,8 +400,10 @@ def main():
         require(not any("TUI_SECOND_CONVERSATION" in record["text"] for record in view.records.values()),
                 "terminal navigation silently retargeted chat")
 
-        image = directory / "one-pixel.png"
-        image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGdQAAAAASUVORK5CYII=")
+        image = directory / "attachment.png"
+        # Native image normalization requires sides >= 8 pixels and area >= 512.
+        # This valid 32x32 PNG stays below its re-encoding caps, preserving bytes.
+        image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKklEQVR42u3NQQkAAAgEsCtjZJNZyBQ+hMH+S/WcikAgEAgEAoFAIPgSLMgmNFuv4A1XAAAAAElFTkSuQmCC")
         image.write_bytes(image_bytes)
         attachment = directory / "attachment.txt"
         attachment.write_text("NATIVE_FILE_ATTACHMENT_MARKER\n")
@@ -417,10 +419,30 @@ def main():
         attachment_turn = "turn-" + hashlib.sha256(attached["receipt"].encode()).hexdigest()
         view.until(lambda: any(record["turn_id"] == attachment_turn and record["role"] == "assistant" and
                                record["state"] == "completed" for record in view.records.values()))
-        require(any("NATIVE_FILE_ATTACHMENT_MARKER" in json.dumps(item["request"]) and
-                    base64.b64encode(image_bytes).decode() in json.dumps(item["request"])
-                    for item in Model.requests if item["path"].endswith("chat/completions")),
-                "native model did not receive the selected file bytes and image")
+        with Model.lock:
+            completion_requests = [item for item in Model.requests if item["path"].endswith("chat/completions")]
+        delivered = any("NATIVE_FILE_ATTACHMENT_MARKER" in json.dumps(item["request"]) and
+                        base64.b64encode(image_bytes).decode() in json.dumps(item["request"])
+                        for item in completion_requests)
+        if not delivered:
+            # CI retains CTest output even when the detailed native directory is
+            # absent. Bound this report and retain the exact-byte assertion.
+            recent = []
+            for item in completion_requests[-8:]:
+                wire = json.dumps(item["request"])
+                notices = []
+                for match in re.finditer(r"<image_(?:dropped_notice|compression_notice|re_encode_fallback)>.*?</image_[a-z_]+>", wire):
+                    notices.append(match.group(0)[:1024])
+                    if len(notices) == 2:
+                        break
+                recent.append({"path": item["path"][:256], "attachment_probe": "CHAT_ATTACHMENT_PROBE" in wire,
+                               "file_marker": "NATIVE_FILE_ATTACHMENT_MARKER" in wire,
+                               "exact_image": base64.b64encode(image_bytes).decode() in wire,
+                               "native_image_notices": notices})
+            print(json.dumps({"attachment_delivery_failure": {"image_bytes": len(image_bytes),
+                "image_sha256": hashlib.sha256(image_bytes).hexdigest(),
+                "completion_request_count": len(completion_requests), "recent_requests": recent}}), flush=True)
+        require(delivered, "native model did not receive the selected file bytes and image")
         user_blocks = [view.records[record_id] for record_id in view.order
                        if view.records[record_id]["turn_id"] == attachment_turn and view.records[record_id]["role"] == "user"]
         require([record["kind"] for record in user_blocks] == ["markdown", "image", "markdown", "file", "markdown"],
