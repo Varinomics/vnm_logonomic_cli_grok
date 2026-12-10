@@ -108,7 +108,7 @@ int main(int argc, char** argv)
         addon::Session_chat_target chat_target{target.provider_session_id, target.working_directory,
             target.launcher_argv, target.launch_environment, target.correlation, patch->session_chat->binding};
         const auto catalog = addon::decode_session_chat_list_result(invoke({"session-chat", 2}, "list",
-            addon::encode_session_chat_list_request({chat_target})), &failure);
+            addon::encode_session_chat_list_request({chat_target, {}})), &failure);
         check(catalog && !catalog->available, "package negotiation invented a resident native conversation");
         auto chat_only = prepare;
         chat_only.session_wake.reset();
