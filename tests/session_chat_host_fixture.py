@@ -71,18 +71,10 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def process_alive(record):
-    try:
-        fields = Path(f"/proc/{record['pid']}/stat").read_text().rsplit(")", 1)[1].split()
-        return fields[0] != "Z" and fields[19] == record["start_ticks"]
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-
-
 def main():
     support = Path(sys.argv[sys.argv.index("--support-directory") + 1]).resolve(strict=True)
     sys.path.insert(0, str(support))
-    from provider_chat_peer import assistant_text, parse_arguments, read_records, run_peer
+    from provider_chat_peer import assistant_text, parse_arguments, process_alive, read_records, run_peer
 
     options = parse_arguments("grok")
     root = options.directory
