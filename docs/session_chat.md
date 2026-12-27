@@ -82,7 +82,7 @@ receipts admitted under a closed subscription retain their original meaning.
 
 The ACP connection supplies `session/update`, `_x.ai/session/update`, native
 queue notifications, prompt completion and pending/resolved interaction events.
-The adapter reads a bounded event queue through short held private requests.
+The adapter reads the event queue in pages through short held private requests.
 An idle event read produces no native RPC. Host observation uses
 `Session_chat_channel`'s acknowledged pages, one outstanding page and 60-second
 held observe contract. There is no transcript polling, terminal scraping,
@@ -92,8 +92,7 @@ History coverage is **retained window**, starting when this adapter subscribes.
 The source does not offer a qualifying initial full-history snapshot in this
 route; `session/load` would perform an attach/cold-load and change native client
 configuration. The adapter retains its captured event window across chat view
-toggles. Reaching a bound reports resynchronization/unavailability explicitly;
-it does not silently trim a partial answer.
+toggles, whole and for as long as the terminal session lives.
 
 Native event IDs deduplicate streamed chunks. Contiguous text chunks within one
 native turn/content kind preserve one ordered block, including intact Markdown,
@@ -174,14 +173,20 @@ serializes private requests per launch and drains events; host observes are
 multiplexed by SDK channels. The short held event read yields to native lifecycle
 hook delivery and mutations.
 
-Native/private frames are at most 16 MiB. The source event queue and adapter
-retained window are each at most 8 MiB / 16,384 frames. Native pending callbacks
-are bounded to 128 and 8 MiB. Attachments are bounded to 4 MiB total per submit,
-read as regular selected files with the shared bounded file reader. SDK channel
-content, pending requests, pages, immutable resources and the 1,024-entry
-mutation ledger retain their shared limits. The native launch has a 16,384-entry
-receipt/claim ceiling; the adapter has finite launch/subscription tombstones.
-Overflow ends authority explicitly rather than dropping a native line.
+The private endpoint reads each message in pieces. Grok's
+[stdio client](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-pager-bin/src/main.rs#L1192-L1208)
+strips the line terminator. The
+[leader protocol](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-shell/src/leader/protocol.rs#L104-L135)
+allows up to 64 MiB for the JSON frame including the escaped ACP payload.
+Sending a larger frame loses the connection. The bridge refuses an oversized
+prompt or answer with `payload_too_large` before writing it. A refused answer
+leaves the question open. The adapter reads selected attachments as regular
+files through the shared file reader.
+
+The bridge pages events in groups of up to 64 frames or 8 MiB. A longer frame
+travels alone. The adapter retains the events across views and publishes only
+the rows changed by each event. The SDK mutation ledger and the native launch's
+receipt ledger continue to govern operation replay.
 
 ## Qualification and example
 

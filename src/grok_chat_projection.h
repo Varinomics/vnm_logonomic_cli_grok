@@ -45,6 +45,7 @@ private:
     void tool(const Json& update, const std::string& turn);
     void completed(const std::string& turn, const std::string& reason, const Json& detail);
     void publish();
+    void changed(const logonomic::cli_addon::Session_chat_record& record);
     void data(logonomic::cli_addon::Session_chat_record& record, Json value);
     logonomic::cli_addon::Session_chat_record& record(const std::string& id);
     std::optional<logonomic::cli_addon::Session_chat_resource> resource(std::string bytes, std::string mime);
@@ -52,6 +53,7 @@ private:
     std::string m_session;
     std::shared_ptr<logonomic::cli_addon::Session_chat_channel> m_channel;
     std::vector<logonomic::cli_addon::Session_chat_record> m_records;
+    std::vector<logonomic::cli_addon::Session_chat_change> m_changes; // Not yet told to the channel.
     std::map<std::string, std::size_t> m_positions;
     std::map<std::string, Chat_request> m_requests;
     std::map<std::string, Json> m_tools;

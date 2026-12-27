@@ -9,8 +9,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -110,7 +113,7 @@ int native_peer(const std::vector<std::string>& args)
     auto prompt_seen = event(token, "prompt-seen");
     auto control_initialized = event(token, "control-initialized");
     for (std::string line; std::getline(std::cin, line);) {
-        const auto query = json::parse(line);
+        const auto query = grok::parse_message(line);
         require(query.has_value(), "native fixture input was not JSON");
         const auto method = json::text(*query, "method");
         if (method == "test/pause") {
@@ -133,7 +136,10 @@ int native_peer(const std::vector<std::string>& args)
             continue;
         }
         Json result = Json::object();
-        if (method == "initialize") {
+        if (method == "test/length") {
+            result = Json((std::int64_t)json::text(json::member(*query, "params"), "text").size());
+        }
+        else if (method == "initialize") {
             result = json::object({{"protocolVersion", Json(1)},
                 {"_meta", json::object({{"agentInstanceId", Json("fixture-leader")}})}});
         }
@@ -342,12 +348,41 @@ void native_contracts(const std::string& bridge, const std::string& peer)
         }
         until(*runtime, [](const auto& value) { return value.request_disconnected; });
         auto replacement = connect_client(peers.token);
-        const std::string maximum_request(65536, 'r');
-        write(replacement.get(), maximum_request);
-        require(until(*runtime, [](const auto& value) { return value.request.has_value(); }).request == maximum_request,
-            "closed client listener did not rearm or maximum private message changed");
+        const std::string filling_request(65536, 'r');
+        write(replacement.get(), filling_request);
+        require(until(*runtime, [](const auto& value) { return value.request.has_value(); }).request == filling_request,
+            "closed client listener did not rearm or a request that fills the pipe changed");
     }
     std::cout << "pre-wait connect/read, reply retention, disconnect and rearm passed\n";
+    {
+        // Far above every buffer on the way, in both directions of both links.
+        const std::string text(20 * 1024 * 1024, 't');
+        Peers peers;
+        auto runtime = grok::start_wake_runtime(peers.token, {peer});
+        require(bool(runtime), "long message runtime did not start");
+        auto exchanged = std::async(std::launch::async, [&] {
+            return grok::exchange_wake_request(peers.token, text, [](int delay) {
+                if (delay) { Sleep((DWORD)delay); }
+                return false;
+            });
+        });
+        const auto request = until(*runtime, [](const auto& value) { return value.request.has_value(); },
+            std::chrono::seconds(30));
+        require(request.request == text, "long private request changed on the way");
+        require(runtime->write_control(addon::serialize_json(json::object({{"id", Json("length")},
+            {"method", Json("test/length")}, {"params", json::object({{"text", Json(text)}})}})) + '\n'),
+            "long native line was refused");
+        const auto counted = until(*runtime, [](const auto& value) { return !value.control_lines.empty(); },
+            std::chrono::seconds(30));
+        const auto answer = json::parse(counted.control_lines.front());
+        require(answer && json::member(*answer, "result") == Json((std::int64_t)text.size()),
+            "long native line did not arrive whole");
+        runtime->reply(text);
+        until(*runtime, [](const auto& value) { return value.request_disconnected; }, std::chrono::seconds(30));
+        const auto response = exchanged.get();
+        require(response.request_written && response.response == text, "long private response changed on the way");
+    }
+    std::cout << "messages of any length passed in both directions\n";
     {
         Peers peers;
         auto runtime = grok::start_wake_runtime(peers.token, {peer});

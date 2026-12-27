@@ -7,12 +7,24 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <utility>
 
 namespace grok {
 namespace addon = logonomic::cli_addon;
 namespace j = addon::json;
 namespace {
+
+// What one reply to the adapter carries. A longer event goes alone.
+constexpr std::size_t k_event_page_bytes = 8 * 1024 * 1024;
+
+// The leader receives an ACP line as a string inside its own JSON frame.
+bool fits_grok(const std::string& line)
+{
+    if (line.size() >= k_grok_message_bytes) return false;
+    return addon::serialize_json(j::object({{"type", Json("acp")}, {"payload", Json(line)}})).size() <=
+        k_grok_message_bytes;
+}
 
 Json unavailable(std::string reason)
 {
@@ -107,7 +119,7 @@ void Chat_native::query(std::string method, Json params)
 {
     m_pending->native_id = "logonomic-chat-" + std::to_string(++m_next_request);
     m_write = addon::serialize_json(j::object({{"jsonrpc", Json("2.0")},
-        {"id", Json(m_pending->native_id)}, {"method", Json(std::move(method))}, {"params", std::move(params)}})) + '\n';
+        {"id", Json(m_pending->native_id)}, {"method", Json(std::move(method))}, {"params", std::move(params)}}));
 }
 
 void Chat_native::request(const Json& request)
@@ -196,21 +208,22 @@ void Chat_native::request(const Json& request)
     if (operation == "chat-submit") {
         if (!stream->second.input_available) { fail("native_interaction_pending_in_terminal"); return; }
         const auto& prompt = j::member(payload, "prompt");
-        if (!prompt.is_array() || prompt.as_array().empty() || prompt.as_array().size() > addon::k_max_session_chat_inputs) {
+        if (!prompt.is_array() || prompt.as_array().empty()) {
             fail("native_chat_prompt_invalid"); return;
         }
+        // Validate the strings here. Admission depends on the encoded frame.
+        constexpr auto unbounded = std::numeric_limits<std::size_t>::max();
         for (const auto& input : prompt.as_array()) {
             const auto type = j::text(input, "type");
-            const bool text = type == "text" && j::bounded_string(j::member(input, "text"), addon::k_max_session_chat_submit_bytes);
+            const bool text = type == "text" && j::bounded_string(j::member(input, "text"), unbounded);
             const bool image = type == "image" && m_image_input &&
                 j::text(input, "mimeType").starts_with("image/") &&
-                j::bounded_string(j::member(input, "data"), 6 * 1024 * 1024);
+                j::bounded_string(j::member(input, "data"), unbounded);
             const bool file = type == "resource" && m_file_input && j::member(input, "resource").is_object();
             if (!text && !image && !file) {
                 fail("native_chat_input_unavailable"); return;
             }
         }
-        if (addon::serialize_json(prompt).size() > 6 * 1024 * 1024) { fail("native_chat_input_capacity"); return; }
         m_pending->prompt_id = "logonomic-chat-" + stream_id + "-" + operation_id;
         stream->second.receipts.emplace(operation_id, std::pair{digest,
             disposition("uncertain", "native_chat_operation_pending")});
@@ -232,18 +245,26 @@ void Chat_native::request(const Json& request)
         stream->second.receipts.emplace(operation_id, std::pair{digest,
             disposition("uncertain", "native_chat_response_unconfirmed")});
         ++m_receipts;
-        m_claims.emplace(request_id, stream_id + operation_id);
         m_write = addon::serialize_json(j::object({{"jsonrpc", Json("2.0")},
-            {"id", native_request->native_id}, {"result", *answer}})) + '\n';
+            {"id", native_request->native_id}, {"result", *answer}}));
+    }
+    if (!fits_grok(m_write)) {
+        m_write.clear();
+        mutation(disposition("rejected", addon::reason::k_payload_too_large));
+        return;
+    }
+    if (operation == "chat-respond") {
+        m_claims.emplace(j::text(payload, "request_id"), stream_id + operation_id);
     }
 }
 
 std::string Chat_native::take_write()
 {
     auto bytes = std::exchange(m_write, {});
-    if (!bytes.empty() && m_pending &&
-        (m_pending->operation == "chat-submit" || m_pending->operation == "chat-respond"))
-    {
+    if (bytes.empty()) return bytes;
+    // The stdio client consumes the delimiter before forwarding the payload.
+    bytes += '\n';
+    if (m_pending && (m_pending->operation == "chat-submit" || m_pending->operation == "chat-respond")) {
         m_pending->dispatched = true;
         if (m_pending->operation == "chat-respond") {
             // ACP reverse responses have no winner acknowledgement. Neither
@@ -296,10 +317,6 @@ void Chat_native::publish(Json event)
 {
     if (m_consumer.empty() || !m_reason.empty()) return;
     const auto bytes = addon::serialize_json(event).size();
-    if (m_events.size() >= 16384 || bytes > 8 * 1024 * 1024 - m_event_bytes) {
-        close("native_chat_event_capacity"); return;
-    }
-    m_event_bytes += bytes;
     m_events.push_back({++m_sequence, std::move(event), bytes});
 }
 
@@ -307,17 +324,14 @@ void Chat_native::events()
 {
     const auto after = number(j::text(m_pending->payload, "cursor"));
     if (!after || *after < m_acknowledged || *after > m_sequence) { fail("native_chat_cursor_invalid"); return; }
-    while (!m_events.empty() && m_events.front().sequence <= *after) {
-        m_event_bytes -= m_events.front().bytes;
-        m_events.pop_front();
-    }
+    while (!m_events.empty() && m_events.front().sequence <= *after) m_events.pop_front();
     m_acknowledged = *after;
     if (m_events.empty() && Clock::now() < m_pending->deadline) return;
     Json frames = Json::array();
     std::uint64_t cursor = *after;
     std::size_t bytes = 0;
     for (const auto& event : m_events) {
-        if (frames.as_array().size() >= 64 || bytes + event.bytes > 8 * 1024 * 1024) break;
+        if (frames.as_array().size() >= k_event_page_frames || (bytes && bytes + event.bytes > k_event_page_bytes)) break;
         frames.push_back(event.value);
         bytes += event.bytes;
         cursor = event.sequence;
@@ -361,9 +375,6 @@ void Chat_native::receive_event(const Json& event)
                 close("native_chat_interaction_invalid"); return;
             }
             if (!m_interactions.contains(key)) {
-                if (m_interactions.size() >= addon::k_max_session_chat_pending_requests) {
-                    close("native_chat_request_capacity"); return;
-                }
                 m_interactions.emplace(key, std::pair{j::text(update, "kind"), std::string{}});
             }
         }
@@ -379,15 +390,7 @@ void Chat_native::receive_event(const Json& event)
                 close("native_chat_request_identity_changed"); return;
             }
         }
-        if (!m_requests.contains(request->request.id) && m_requests.size() >= 128) {
-            close("native_chat_request_capacity"); return;
-        }
         m_requests[request->request.id] = event;
-        std::size_t retained = 0;
-        for (const auto& [id, request] : m_requests) retained += addon::serialize_json(request).size();
-        if (retained > addon::k_max_session_chat_retained_bytes) {
-            close("native_chat_request_bytes_capacity"); return;
-        }
     }
     if (const auto resolved = chat_resolved(event)) {
         m_interactions.erase(*resolved);
@@ -486,10 +489,7 @@ void Chat_native::receive_response(const Json& response)
 
 void Chat_native::receive(std::string_view line)
 {
-    addon::Json_parse_limits limits;
-    limits.max_bytes = k_chat_transport_bytes;
-    limits.max_string_bytes = k_chat_transport_bytes;
-    const auto value = addon::parse_json(line, limits, nullptr);
+    const auto value = parse_message(line);
     if (!value || j::text(*value, "jsonrpc") != "2.0") { close("native_chat_record_invalid"); return; }
     const auto id = j::text(*value, "id");
     if (id == "logonomic-wake-initialize") {

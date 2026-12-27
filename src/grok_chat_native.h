@@ -3,15 +3,20 @@
 #include "grok_json.h"
 
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace grok {
 
-inline constexpr std::size_t k_chat_transport_bytes = 16 * 1024 * 1024;
+// Grok's leader protocol closes the connection on a larger JSON frame.
+inline constexpr std::size_t k_grok_message_bytes = 64 * 1024 * 1024;
+inline constexpr std::size_t k_event_page_frames  = 64;
 
 // Runs on the original session bridge's native event loop. There is one native
 // ACP connection and one finite private request at a time; event reads never
@@ -80,7 +85,6 @@ private:
     std::map<std::pair<std::string, std::string>, std::pair<std::string, std::string>> m_interactions;
     std::map<std::string, std::string> m_claims;
     std::deque<Event> m_events;
-    std::size_t m_event_bytes = 0;
     std::uint64_t m_sequence = 0;
     std::uint64_t m_acknowledged = 0;
     std::uint64_t m_next_request = 0;

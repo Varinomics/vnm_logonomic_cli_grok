@@ -136,10 +136,7 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
             chat.close("native_control_closed");
         }
         if (events.request) {
-            addon::Json_parse_limits limits;
-            limits.max_bytes = k_chat_transport_bytes;
-            limits.max_string_bytes = k_chat_transport_bytes;
-            const auto envelope = addon::parse_json(*events.request, limits, nullptr);
+            const auto envelope = parse_message(*events.request);
             const auto operation = envelope ? json_util::text(*envelope, "operation") : std::string{};
             const bool notify = operation == "notify";
             if (envelope && operation.starts_with("chat-")) chat.request(*envelope);

@@ -1,5 +1,4 @@
 #include "grok_wake_transport.h"
-#include "grok_chat_native.h"
 
 #if defined(__linux__) || defined(__APPLE__)
 
@@ -38,8 +37,11 @@ namespace {
 
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t k_max_message_bytes = k_chat_transport_bytes;
-constexpr std::size_t k_max_native_line_bytes = k_chat_transport_bytes;
+
+// How long the other side of a connection may leave it standing still. A
+// message may be of any length, and each piece that moves shows that it is there.
+constexpr auto k_client_wait = std::chrono::seconds(6);
+constexpr auto k_write_wait  = std::chrono::milliseconds(250);
 
 class Descriptor
 {
@@ -199,13 +201,15 @@ std::optional<int> collect_exit(pid_t& child)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-bool write_bounded(int descriptor, std::string_view bytes, Clock::time_point deadline)
+bool write_bounded(int descriptor, std::string_view bytes)
 {
     std::size_t offset = 0;
+    auto deadline = Clock::now() + k_write_wait;
     while (offset < bytes.size() && Clock::now() < deadline) {
         const ssize_t count = send_socket(descriptor, bytes.data() + offset, bytes.size() - offset);
         if (count > 0) {
             offset += static_cast<std::size_t>(count);
+            deadline = Clock::now() + k_write_wait;
         }
         else
         if (count < 0 && errno == EINTR) {
@@ -323,9 +327,8 @@ public:
 
     bool write_control(std::string_view bytes) override
     {
-        if (m_start_failed || m_control_channel.get() < 0 || bytes.size() > k_max_message_bytes) return false;
-        const bool written = write_bounded(
-            m_control_channel.get(), bytes, Clock::now() + std::chrono::milliseconds(250));
+        if (m_start_failed || m_control_channel.get() < 0) return false;
+        const bool written = write_bounded(m_control_channel.get(), bytes);
         if (!written) m_control_channel.reset();
         return written;
     }
@@ -352,7 +355,7 @@ public:
             const int client = accept_socket(m_listener.get());
             if (client >= 0) {
                 m_client.reset(client);
-                m_client_deadline = Clock::now() + std::chrono::seconds(6);
+                m_client_deadline = Clock::now() + k_client_wait;
                 if (!same_user(client)) disconnect_request(result);
             }
         }
@@ -362,10 +365,10 @@ public:
 
     void reply(std::string_view bytes) override
     {
-        if (m_client.get() >= 0 && bytes.size() <= k_max_message_bytes) {
+        if (m_client.get() >= 0) {
             std::string response(bytes);
             if (response.empty() || response.back() != '\n') response += '\n';
-            (void)write_bounded(m_client.get(), response, Clock::now() + std::chrono::milliseconds(250));
+            (void)write_bounded(m_client.get(), response);
         }
         m_client.reset();
         m_request.clear();
@@ -384,14 +387,7 @@ private:
                 std::string_view incoming(buffer.data(), static_cast<std::size_t>(count));
                 while (!incoming.empty()) {
                     const auto newline = incoming.find('\n');
-                    const auto fragment = incoming.substr(0, newline);
-                    if (m_control_buffer.size() + fragment.size() > k_max_native_line_bytes) {
-                        m_control_buffer.clear();
-                        m_control_channel.reset();
-                        result.control_closed = true;
-                        return;
-                    }
-                    m_control_buffer.append(fragment);
+                    m_control_buffer.append(incoming.substr(0, newline));
                     if (newline == std::string_view::npos) break;
                     result.control_lines.push_back(std::move(m_control_buffer));
                     m_control_buffer.clear();
@@ -433,12 +429,10 @@ private:
                     disconnect_request(result);
                     return;
                 }
+                const auto known = m_request.size();
                 m_request.append(buffer.data(), static_cast<std::size_t>(count));
-                if (m_request.size() > k_max_message_bytes) {
-                    disconnect_request(result);
-                    return;
-                }
-                const auto newline = m_request.find('\n');
+                m_client_deadline = Clock::now() + k_client_wait;
+                const auto newline = m_request.find('\n', known);
                 if (newline != std::string::npos) {
                     if (newline + 1 != m_request.size()) {
                         disconnect_request(result);
@@ -516,7 +510,7 @@ Wake_channel_result exchange_wake_request(
     const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch)
 {
     Wake_channel_result result;
-    if (!valid_token(token) || request.size() >= k_max_message_bytes || wait_for_cancel(0)) return result;
+    if (!valid_token(token) || wait_for_cancel(0)) return result;
     const auto directory = runtime_directory(token);
     const auto path = directory + "/control.sock";
     if (!private_path(directory, true) || !private_path(path, false)) return result;
@@ -531,7 +525,7 @@ Wake_channel_result exchange_wake_request(
     if (message.empty() || message.back() != '\n') message += '\n';
     std::size_t offset = 0;
     std::string response;
-    const auto deadline = Clock::now() + std::chrono::seconds(6);
+    auto deadline = Clock::now() + k_client_wait;
     std::array<char, 65536> buffer{};
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
         if (offset < message.size()) {
@@ -547,6 +541,7 @@ Wake_channel_result exchange_wake_request(
             else (void)write();
             if (count > 0) {
                 offset += static_cast<std::size_t>(count);
+                deadline = Clock::now() + k_client_wait;
                 continue;
             }
             else
@@ -557,9 +552,10 @@ Wake_channel_result exchange_wake_request(
         else {
             const ssize_t count = ::recv(channel.get(), buffer.data(), buffer.size(), 0);
             if (count > 0) {
+                const auto known = response.size();
                 response.append(buffer.data(), static_cast<std::size_t>(count));
-                if (response.size() > k_max_message_bytes) return result;
-                const auto newline = response.find('\n');
+                deadline = Clock::now() + k_client_wait;
+                const auto newline = response.find('\n', known);
                 if (newline != std::string::npos) {
                     if (newline + 1 == response.size()) result.response = response.substr(0, newline);
                     return result;

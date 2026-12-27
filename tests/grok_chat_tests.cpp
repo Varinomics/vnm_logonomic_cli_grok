@@ -6,12 +6,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace addon = logonomic::cli_addon;
@@ -197,6 +202,83 @@ void native_protocol(const std::vector<Json>& interactions)
         "a reconnected native initialize revived selected authority");
 }
 
+// The stdio client and leader protocol linked in docs/session_chat.md
+// determine what both a prompt and a response can carry in one frame.
+void form_response_size(const std::vector<Json>& interactions)
+{
+    Protocol fixture;
+    fixture.open();
+    fixture.native.receive(addon::serialize_json(interactions[6]));
+    fixture.native.receive(addon::serialize_json(interactions[7]));
+    const auto form = grok::chat_request(interactions[7]);
+    require(form && form->method == "x.ai/mcp/elicit", "native form did not decode");
+    const auto respond = [&](std::string value) {
+        fixture.request("chat-respond", j::object({{"stream_id", Json(fixture.stream)},
+            {"operation_id", Json(addon::random_nonce_hex())}, {"request_id", Json(form->request.id)},
+            {"revision", Json(1)}, {"kind", Json("answer")},
+            {"response", j::object({{"text", Json(std::move(value))}})}}));
+        return fixture.native.take_write();
+    };
+
+    // Each quotation mark needs four bytes in the leader frame, before the envelope.
+    require(respond(std::string(16 * 1024 * 1024, '"')).empty(), "an oversized form answer was sent to Grok");
+    const auto refused = fixture.reply();
+    require(j::text(refused, "disposition") == "rejected" && j::text(refused, "reason") == "payload_too_large",
+        "the host did not learn why the answer was refused");
+    require(!respond("short answer").empty() && j::text(fixture.reply(), "disposition") == "uncertain",
+        "a refused answer claimed the form");
+}
+
+void messages_of_any_length()
+{
+    Protocol fixture;
+    fixture.open();
+    const auto submit = [&](Json prompt) {
+        fixture.request("chat-submit", j::object({{"stream_id", Json(fixture.stream)},
+            {"operation_id", Json(addon::random_nonce_hex())}, {"prompt", std::move(prompt)}}));
+    };
+    const auto accepts = [&](const Json& prompt) {
+        submit(prompt);
+        auto line = fixture.native.take_write();
+        require(!line.empty() && line.back() == '\n', "a prompt within Grok's frame did not reach the native link");
+        line.pop_back();
+        const auto sent = grok::parse_message(line);
+        require(sent && j::member(j::member(*sent, "params"), "prompt") == prompt, "prompt did not reach Grok whole");
+        const auto prompt_id = j::text(j::member(j::member(*sent, "params"), "_meta"), "promptId");
+        fixture.native.receive(addon::serialize_json(event("_x.ai/queue/changed", j::object({
+            {"sessionId", Json("native-session")}, {"runningPromptId", Json(prompt_id)}, {"entries", Json::array()}}))));
+        require(j::text(fixture.reply(), "disposition") == "accepted", "native queue admission was lost");
+        return line;
+    };
+
+    auto parts = Json::array();
+    for (int part = 0; part < 100; ++part) {
+        parts.push_back(j::object({{"type", Json("text")}, {"text", Json(std::string(100 * 1024, 'x'))}}));
+    }
+    accepts(parts);
+
+    // The stdio client strips the delimiter. The leader counts the enclosing
+    // JSON object. A quotation mark takes two bytes in the line and four there.
+    const auto message = [](std::string text) {
+        auto prompt = Json::array();
+        prompt.push_back(j::object({{"type", Json("text")}, {"text", Json(std::move(text))}}));
+        return prompt;
+    };
+    const auto size = [](const std::string& line) {
+        return addon::serialize_json(j::object({{"type", Json("acp")}, {"payload", Json(line)}})).size();
+    };
+    constexpr std::size_t limit = 64 * 1024 * 1024;
+    const auto room = limit - size(accepts(message("x"))) + 1;
+    std::string ending(room / 4, '"');
+    ending.append(room % 4, 'x');
+    require(size(accepts(message(ending))) == limit, "the prompt did not fill the leader frame");
+    submit(message(ending + "x"));
+    const auto refused = fixture.reply();
+    require(j::text(refused, "disposition") == "rejected" && j::text(refused, "reason") == "payload_too_large" &&
+        fixture.native.take_write().empty(), "a message that ends Grok's connection was sent");
+    accepts(parse(R"([{"type":"text","text":"A short one"}])"));
+}
+
 struct View
 {
     Context context;
@@ -206,7 +288,7 @@ struct View
     std::map<std::string, addon::Session_chat_pending_request> requests;
     void drain(const std::shared_ptr<addon::Session_chat_channel>& channel)
     {
-        for (int page = 0; page < 1024; ++page) {
+        for (;;) {
             addon::Contract_failure failure;
             const auto batch = channel->observe(context, {channel->stream_id(), cursor}, &failure);
             require(batch.has_value(), failure.reason_code.c_str());
@@ -216,13 +298,12 @@ struct View
             for (const auto& change : batch->changes) {
                 if (change.kind == addon::Session_chat_change_kind::RESET) { records.clear(); order.clear(); requests.clear(); }
                 if (change.kind == addon::Session_chat_change_kind::UPSERT) {
-                    records[change.record.id] = change.record;
-                    std::erase(order, change.record.id);
+                    if (!records.insert_or_assign(change.record.id, change.record).second)
+                        std::erase(order, change.record.id);
                     auto insertion = order.begin();
                     if (!change.after_id.empty()) {
-                        insertion = std::find(order.begin(), order.end(), change.after_id);
-                        require(insertion != order.end(), "ordered change lost its predecessor");
-                        ++insertion;
+                        insertion = std::find(order.rbegin(), order.rend(), change.after_id).base();
+                        require(insertion != order.begin(), "ordered change lost its predecessor");
                     }
                     order.insert(insertion, change.record.id);
                 }
@@ -236,9 +317,44 @@ struct View
             }
             if (!batch->more) return;
         }
-        throw std::runtime_error("projection did not finish acknowledged paging");
     }
 };
+
+void a_conversation_of_any_length()
+{
+    Protocol fixture;
+    fixture.open();
+    const auto channel = std::make_shared<addon::Session_chat_channel>(addon::random_nonce_hex());
+    channel->set_features(grok::chat_features(true, true));
+    channel->set_input_available(true);
+    channel->set_history_state(true, addon::Session_chat_history_coverage::RETAINED_WINDOW);
+    grok::Chat_projection projection("native-session", channel);
+
+    constexpr std::size_t messages = 17000;
+    const std::string long_answer(12 * 1024 * 1024, 'x');
+    for (std::size_t message = 0; message < messages; ++message) {
+        const auto number = std::to_string(message);
+        fixture.native.receive(addon::serialize_json(
+            chunk("event-" + number, "Message " + number, "user_message_chunk", ("turn-" + number).c_str())));
+    }
+    fixture.native.receive(addon::serialize_json(chunk("event-long", long_answer)));
+    fixture.native.receive(addon::serialize_json(chunk("event-last", " The end.")));
+
+    std::string cursor = "0";
+    for (std::size_t received = 0; received < messages + 2;) {
+        fixture.request("chat-events", j::object({{"cursor", Json(cursor)}}));
+        const auto page = fixture.reply();
+        cursor = j::text(page, "cursor");
+        const auto& events = j::member(page, "events").as_array();
+        require(!events.empty(), "waiting events were not handed over");
+        for (const auto& event : events) projection.event(event);
+        received += events.size();
+    }
+    View view;
+    view.drain(channel);
+    require(view.order.size() == messages + 1 && view.records.at(view.order.front()).text == "Message 0" &&
+        view.records.at(view.order.back()).text == long_answer + " The end.", "a long conversation did not arrive whole");
+}
 
 void media_boundaries()
 {
@@ -364,6 +480,9 @@ int main(int argc, char** argv)
         for (std::string line; std::getline(input, line);) interactions.push_back(parse(line));
         require(interactions.size() >= 10, "interaction fixture unavailable");
         native_protocol(interactions);
+        form_response_size(interactions);
+        messages_of_any_length();
+        a_conversation_of_any_length();
         media_boundaries();
         projection(interactions);
         std::cout << "Grok native protocol and projection fixtures passed; no stock runtime was executed.\n";

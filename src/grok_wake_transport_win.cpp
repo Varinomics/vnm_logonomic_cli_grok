@@ -1,5 +1,4 @@
 #include "grok_wake_transport.h"
-#include "grok_chat_native.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -11,11 +10,18 @@
 #include <filesystem>
 #include <set>
 #include <thread>
+#include <utility>
 
 namespace grok {
 namespace {
-constexpr std::size_t k_request_limit = k_chat_transport_bytes;
 using Clock = std::chrono::steady_clock;
+
+// What one read or write moves. A message may be any number of these, and each
+// one that arrives shows that the other side is there.
+constexpr std::size_t k_piece_bytes = 64 * 1024;
+constexpr auto k_client_wait  = std::chrono::seconds(8);
+constexpr auto k_native_wait  = std::chrono::milliseconds(250);
+constexpr auto k_request_wait = std::chrono::seconds(6);
 
 struct Handle
 {
@@ -63,6 +69,8 @@ public:
     HANDLE event() const { return m_overlapped.hEvent; }
     const char* data() const { return m_buffer.data(); }
 
+    std::string_view received(const io_result_t& result) const { return {m_buffer.data(), result.count}; }
+
     void connect(HANDLE file)
     {
         begin(file);
@@ -81,6 +89,13 @@ public:
 
     void write(HANDLE file, std::string_view bytes)
     {
+        // A message-mode pipe needs one WriteFile call for the whole message.
+        if (bytes.size() > MAXDWORD) {
+            begin(file);
+            m_result.error = ERROR_BAD_LENGTH;
+            SetEvent(m_overlapped.hEvent);
+            return;
+        }
         m_buffer.assign(bytes.begin(), bytes.end());
         begin(file);
         complete(WriteFile(file, m_buffer.data(), (DWORD)m_buffer.size(), &m_result.count, &m_overlapped));
@@ -133,6 +148,10 @@ private:
     void complete(BOOL success)
     {
         m_result.error = success ? ERROR_SUCCESS : GetLastError();
+        if (m_result.error == ERROR_MORE_DATA) {
+            // A part of a message was read at once; ReadFile itself does not say how much.
+            GetOverlappedResult(m_file, &m_overlapped, &m_result.count, FALSE);
+        }
         if (m_result.error != ERROR_IO_PENDING) {
             SetEvent(m_overlapped.hEvent);
         }
@@ -332,11 +351,10 @@ public:
 
     bool write_control(std::string_view bytes) override
     {
-        if (m_closed || bytes.size() > k_request_limit || m_queued_bytes + bytes.size() > k_request_limit) {
+        if (m_closed) {
             return false;
         }
         m_control_queue.emplace_back(bytes);
-        m_queued_bytes += bytes.size();
         if (!m_control_write.active()) {
             start_control_write();
         }
@@ -393,12 +411,15 @@ public:
         }
 
         if (const auto written = m_control_write.take()) {
-            if (written->error != ERROR_SUCCESS || written->count != m_control_queue.front().size()) {
+            if (written->error != ERROR_SUCCESS || written->count != m_control_piece) {
                 close_control(result);
             }
             else {
-                m_queued_bytes -= m_control_queue.front().size();
-                m_control_queue.pop_front();
+                m_control_written += written->count;
+                if (m_control_written == m_control_queue.front().size()) {
+                    m_control_queue.pop_front();
+                    m_control_written = 0;
+                }
                 if (!m_control_queue.empty()) {
                     start_control_write();
                 }
@@ -428,11 +449,6 @@ public:
                 }
                 else {
                     m_pending_output += ch;
-                    if (m_pending_output.size() > k_request_limit) {
-                        m_pending_output.clear();
-                        close_control(result);
-                        return result;
-                    }
                 }
             }
             m_control_read.read(output.value, 16384);
@@ -445,7 +461,7 @@ public:
 
     void reply(std::string_view bytes) override
     {
-        if (!m_connected || m_client_write.active() || bytes.size() > k_request_limit) {
+        if (!m_connected || m_client_write.active()) {
             return;
         }
         m_reply_size = bytes.size();
@@ -457,8 +473,10 @@ public:
 private:
     void start_control_write()
     {
-        m_control_write.write(input.value, m_control_queue.front());
-        m_write_deadline = Clock::now() + std::chrono::milliseconds(250);
+        const auto piece = std::string_view(m_control_queue.front()).substr(m_control_written, k_piece_bytes);
+        m_control_piece = piece.size();
+        m_control_write.write(input.value, piece);
+        m_write_deadline = Clock::now() + k_native_wait;
     }
 
     void close_control(Wake_poll& result)
@@ -469,7 +487,7 @@ private:
         m_control_read.cancel();
         m_control_write.cancel();
         m_control_queue.clear();
-        m_queued_bytes = 0;
+        m_control_written = 0;
         m_closed = result.control_closed = true;
     }
 
@@ -479,6 +497,7 @@ private:
         m_client_write.cancel();
         DisconnectNamedPipe(server.value);
         m_connected = m_received = false;
+        m_request.clear();
         result.request_disconnected = true;
         m_connect.connect(server.value);
     }
@@ -492,8 +511,8 @@ private:
                 return;
             }
             m_connected = true;
-            m_client_deadline = Clock::now() + std::chrono::seconds(8);
-            m_client_read.read(server.value, k_request_limit);
+            m_client_deadline = Clock::now() + k_client_wait;
+            m_client_read.read(server.value, k_piece_bytes);
         }
         if (!m_connected) {
             return;
@@ -503,13 +522,21 @@ private:
             return;
         }
         if (const auto received = m_client_read.take()) {
-            if (received->error != ERROR_SUCCESS || m_received) {
+            const bool more = received->error == ERROR_MORE_DATA;
+            if ((received->error != ERROR_SUCCESS && !more) || m_received) {
                 disconnect_client(result);
                 return;
             }
-            result.request = std::string(m_client_read.data(), received->count);
-            m_received = true;
-            m_client_read.read(server.value, 1);
+            m_request.append(m_client_read.received(*received));
+            m_client_deadline = Clock::now() + k_client_wait;
+            if (more) {
+                m_client_read.read(server.value, k_piece_bytes);
+            }
+            else {
+                result.request = std::exchange(m_request, {});
+                m_received = true;
+                m_client_read.read(server.value, 1);
+            }
         }
         if (const auto written = m_client_write.take()) {
             if (written->error != ERROR_SUCCESS || written->count != m_reply_size) {
@@ -524,7 +551,9 @@ private:
     bool m_closed = false;
     bool m_wait_failed = false;
     std::size_t m_reply_size = 0;
-    std::size_t m_queued_bytes = 0;
+    std::size_t m_control_written = 0;
+    std::size_t m_control_piece = 0;
+    std::string m_request;
     std::string m_pending_output;
     std::deque<std::string> m_control_queue;
     Clock::time_point m_client_deadline;
@@ -577,9 +606,9 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
 {
     Wake_channel_result result;
     const auto name = pipe_name(token);
-    if (name.empty() || request.size() > k_request_limit) return result;
+    if (name.empty()) return result;
     Handle pipe;
-    const auto deadline = Clock::now() + std::chrono::seconds(6);
+    auto deadline = Clock::now() + k_request_wait;
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
         pipe.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
         if (pipe) break;
@@ -604,13 +633,23 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
         if (!written) wait_for_cancel(10);
     }
     if (!written || written->error != ERROR_SUCCESS || written->count != request.size()) return result;
-    operation.read(pipe.value, k_request_limit);
+    std::string response;
+    deadline = Clock::now() + k_request_wait;
+    operation.read(pipe.value, k_piece_bytes);
     while (Clock::now() < deadline && !wait_for_cancel(0)) {
-        if (const auto read = operation.take()) {
-            if (read->error == ERROR_SUCCESS) result.response = std::string(operation.data(), read->count);
+        const auto read = operation.take();
+        if (!read) {
+            wait_for_cancel(10);
+            continue;
+        }
+        if (read->error != ERROR_SUCCESS && read->error != ERROR_MORE_DATA) return result;
+        response.append(operation.received(*read));
+        if (read->error == ERROR_SUCCESS) {
+            result.response = std::move(response);
             return result;
         }
-        wait_for_cancel(10);
+        deadline = Clock::now() + k_request_wait;
+        operation.read(pipe.value, k_piece_bytes);
     }
     return result;
 }

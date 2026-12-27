@@ -92,8 +92,7 @@ int native_fixture(const std::vector<std::string>& arguments)
                 std::ofstream(directory / "fixture-control-closed") << "closed\n";
                 while (true) ::pause();
             }
-            if (line == "oversized-line") std::cout << std::string(1024 * 1024 + 1, 'a') << '\n' << std::flush;
-            else std::cout << line << '\n' << std::flush;
+            std::cout << line << '\n' << std::flush;
         }
         return 0;
     }
@@ -188,18 +187,17 @@ void transport_contract(const std::string& executable)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     require(echoed, "retained ACP client newline framing");
-    require(!fixture.m_runtime->write_control(std::string(16 * 1024 * 1024 + 1, 'a')), "outbound ACP bound");
-    require(fixture.m_runtime->write_control("oversized-line\nstream-preserved\n"), "large native event fixture");
+    const std::string large_line(20 * 1024 * 1024, 'a');
+    require(fixture.m_runtime->write_control(large_line + "\nstream-preserved\n"), "large native event fixture");
     const auto large_deadline = Clock::now() + std::chrono::seconds(2);
     bool preserved = false;
     bool complete_large_record = false;
     // Fixed sleeps throttle this oversized fixture across small socket buffers.
     while (Clock::now() < large_deadline && !preserved) {
         const auto events = fixture.m_runtime->poll();
-        require(!events.control_closed, "bounded large native event disconnected original observer");
+        require(!events.control_closed, "large native event disconnected original observer");
         for (const auto& line : events.control_lines) {
-            require(line.size() <= 16 * 1024 * 1024, "native event memory bound");
-            if (line.size() == 1024 * 1024 + 1) complete_large_record = true;
+            if (line == large_line) complete_large_record = true;
             if (line == "stream-preserved") preserved = true;
         }
         std::this_thread::yield();

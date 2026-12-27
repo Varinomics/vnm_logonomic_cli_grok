@@ -264,6 +264,16 @@ std::optional<addon::Session_chat_resource> Chat_projection::resource(std::strin
     return resource;
 }
 
+void Chat_projection::changed(const addon::Session_chat_record& record)
+{
+    const auto position = m_positions.at(record.id);
+    addon::Session_chat_change change;
+    change.kind   = addon::Session_chat_change_kind::UPSERT;
+    change.record = record;
+    if (position) change.after_id = m_records[position - 1].id;
+    m_changes.push_back(std::move(change));
+}
+
 void Chat_projection::data(addon::Session_chat_record& record, Json value)
 {
     const auto bytes = addon::serialize_json(value);
@@ -282,6 +292,17 @@ void Chat_projection::content(const Json& content, std::string id, std::string m
     const auto record_id = identity("block-", id);
     auto& output = record(record_id);
     if (!output.message_id.empty()) ++output.revision;
+    if (append) {
+        const auto text = j::text(content, "text");
+        output.text += text;
+        addon::Session_chat_change change;
+        change.kind     = addon::Session_chat_change_kind::APPEND_TEXT;
+        change.id       = output.id;
+        change.revision = output.revision;
+        change.text     = text;
+        m_changes.push_back(std::move(change));
+        return;
+    }
     output.message_id = identity("message-", message);
     output.turn_id = turn.empty() ? std::string{} : identity("turn-", turn);
     output.role = role;
@@ -289,8 +310,7 @@ void Chat_projection::content(const Json& content, std::string id, std::string m
     output.phase = reasoning ? addon::Session_chat_phase::COMMENTARY : addon::Session_chat_phase::UNKNOWN;
     if (type == "text") {
         output.kind = reasoning ? addon::Session_chat_record_kind::REASONING : addon::Session_chat_record_kind::MARKDOWN;
-        if (!append) output.text.clear();
-        output.text += j::text(content, "text");
+        output.text = j::text(content, "text");
     }
     else if (type == "image" || type == "audio") {
         const auto bytes = addon::decode_base64(j::text(content, "data"));
@@ -314,6 +334,7 @@ void Chat_projection::content(const Json& content, std::string id, std::string m
         data(output, j::object({{"native", content}}));
         // A URI is display metadata. It grants no local path or URL read.
     }
+    changed(output);
 }
 
 void Chat_projection::tool(const Json& update, const std::string& turn)
@@ -333,6 +354,7 @@ void Chat_projection::tool(const Json& update, const std::string& turn)
     output.label = label(j::text(native, "title"), "Tool");
     output.state = state(j::text(native, "status"));
     data(output, j::object({{"native", native}}));
+    changed(output);
     const auto& contents = j::member(native, "content");
     const auto& raw = j::member(native, "rawOutput");
     if (contents.is_array() || !raw.is_null()) {
@@ -351,6 +373,7 @@ void Chat_projection::tool(const Json& update, const std::string& turn)
                 result.text += j::text(j::member(item, "content"), "text");
         }
         data(result, j::object({{"native", native}}));
+        changed(result);
         if (contents.is_array()) {
             std::size_t index = 0;
             for (const auto& item : contents.as_array()) {
@@ -378,6 +401,7 @@ void Chat_projection::completed(const std::string& turn, const std::string& reas
         record.state = reason == "cancelled" ? addon::Session_chat_record_state::CANCELLED :
             failed ? addon::Session_chat_record_state::FAILED : addon::Session_chat_record_state::COMPLETED;
         ++record.revision;
+        changed(record);
     }
     if (failed || reason == "cancelled") {
         auto& terminal = record(identity("terminal-", turn));
@@ -391,6 +415,7 @@ void Chat_projection::completed(const std::string& turn, const std::string& reas
         terminal.text = j::text(detail, "agentResult");
         if (terminal.text.empty()) terminal.text = j::text(detail, "agent_result");
         data(terminal, j::object({{"native_completion", detail}}));
+        changed(terminal);
     }
     m_chunk.clear();
     m_chunk_group.clear();
@@ -402,9 +427,7 @@ void Chat_projection::update(const Json& params)
     const auto& meta = j::member(params, "_meta");
     const auto event_id = j::text(meta, "eventId");
     if (!event_id.empty()) {
-        if (m_events.contains(event_id)) return;
-        if (m_events.size() >= 16384) { close("native_chat_event_identity_capacity"); return; }
-        m_events.insert(event_id);
+        if (!m_events.insert(event_id).second) return;
     }
     const auto kind = j::text(update, "sessionUpdate");
     auto turn = j::text(meta, "promptId");
@@ -436,16 +459,9 @@ void Chat_projection::update(const Json& params)
 
 void Chat_projection::publish()
 {
-    std::size_t retained = 0;
-    for (const auto& [id, tool] : m_tools) retained += addon::serialize_json(tool).size();
-    for (const auto& [id, request] : m_requests) retained += addon::serialize_json(request.parameters).size();
-    if (retained > addon::k_max_session_chat_retained_bytes || m_records.size() > addon::k_max_session_chat_retained_records ||
-        m_requests.size() > addon::k_max_session_chat_pending_requests) {
-        close("native_chat_projection_capacity"); return;
-    }
     std::vector<addon::Session_chat_pending_request> requests;
     for (const auto& [id, request] : m_requests) requests.push_back(request.request);
-    if (!m_channel->replace_records(m_records) || !m_channel->replace_requests(std::move(requests)))
+    if (!m_channel->change_records(std::exchange(m_changes, {})) || !m_channel->replace_requests(std::move(requests)))
         close("native_chat_projection_invalid");
 }
 

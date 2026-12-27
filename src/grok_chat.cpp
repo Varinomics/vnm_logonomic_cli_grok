@@ -3,6 +3,7 @@
 #include "grok_chat_projection.h"
 #include "grok_wake_transport.h"
 
+#include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/package_source.h>
 #include <logonomic_cli_addon/session_contracts.h>
 #include <logonomic_cli_addon/sha256.h>
@@ -13,10 +14,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace grok {
 namespace addon = logonomic::cli_addon;
@@ -134,7 +138,7 @@ public:
         stream->projection = std::make_unique<Chat_projection>(request.conversation_id, stream->channel);
         // The I/O lock keeps the event reader behind this admission. Frames
         // delivered during native subscription are still queued at the source.
-        for (const auto& event : m_retained) stream->projection->event(event);
+        for (const auto& event : m_retained) stream->projection->event(*parse_message(event));
         m_streams.emplace(request.subscription_id, stream);
         outcome = *decoded;
         start_reader();
@@ -159,7 +163,6 @@ private:
             stream->projection.reset();
         }
         m_retained.clear();
-        m_retained_bytes = 0;
     }
 
     Exchange exchange(std::string operation, Json payload, const Cancel& cancelled, const Wake_dispatch& dispatch = {})
@@ -176,10 +179,7 @@ private:
                 invalidate("native_chat_transport_closed");
             return result;
         }
-        addon::Json_parse_limits limits;
-        limits.max_bytes = k_chat_transport_bytes;
-        limits.max_string_bytes = k_chat_transport_bytes;
-        result.value = addon::parse_json(*response.response, limits, nullptr);
+        result.value = parse_message(*response.response);
         if (!result.value || !result.value->is_object()) {
             invalidate("native_chat_response_invalid");
             return {std::nullopt, response.request_written};
@@ -213,13 +213,18 @@ private:
     addon::Session_chat_mutation_result submit(addon::Invocation_context& context,
         const addon::Session_chat_submit_request& request, const std::shared_ptr<Stream>& stream)
     {
+        // Text and selected bytes can only grow when encoded. Leave the final
+        // decision to the bridge, which has the complete ACP frame.
+        const addon::Session_chat_mutation_result too_large{
+            addon::Session_chat_disposition::REJECTED, addon::reason::k_payload_too_large};
+        auto remaining = k_grok_message_bytes;
         Json prompt = Json::array();
-        std::size_t bytes = 0;
         for (const auto& input : request.inputs) {
             if (context.cancel_requested()) return unavailable("native_chat_cancelled");
             if (input.kind == addon::Session_chat_input_kind::TEXT) {
+                if (input.text.size() > remaining) return too_large;
+                remaining -= input.text.size();
                 prompt.push_back(j::object({{"type", Json("text")}, {"text", Json(input.text)}}));
-                bytes += input.text.size();
                 continue;
             }
             if (input.kind != addon::Session_chat_input_kind::IMAGE && input.kind != addon::Session_chat_input_kind::FILE)
@@ -229,10 +234,11 @@ private:
             if (!native_path.is_absolute() || native_path.filename().empty())
                 return unavailable("native_chat_attachment_unavailable");
             addon::Directory_package_source source(native_path.parent_path());
-            const auto content = source.read(addon::path_to_utf8(native_path.filename()), 4 * 1024 * 1024, nullptr);
+            addon::Source_error error;
+            const auto content = source.read(addon::path_to_utf8(native_path.filename()), remaining, &error);
+            if (!content && error.kind == addon::Source_error_kind::TOO_LARGE) return too_large;
             if (!content) return unavailable("native_chat_attachment_unavailable");
-            bytes += content->size();
-            if (bytes > 4 * 1024 * 1024) return unavailable("native_chat_attachment_capacity");
+            remaining -= content->size();
             if (input.kind == addon::Session_chat_input_kind::IMAGE) {
                 if (!input.mime_type.starts_with("image/")) return unavailable("native_chat_image_type_invalid");
                 prompt.push_back(j::object({{"type", Json("image")}, {"mimeType", Json(input.mime_type)},
@@ -274,18 +280,13 @@ private:
                     }
                     const auto& events = j::member(*response.value, "events");
                     const auto cursor = j::text(*response.value, "cursor");
-                    if (!events.is_array() || events.as_array().size() > 64 || cursor.empty() || cursor.size() > 32) {
+                    if (!events.is_array() || events.as_array().size() > k_event_page_frames ||
+                        cursor.empty() || cursor.size() > 32)
+                    {
                         invalidate("native_chat_event_page_invalid"); return;
                     }
                     for (const auto& event : events.as_array()) {
-                        const auto size = addon::serialize_json(event).size();
-                        if (m_retained.size() >= addon::k_max_session_chat_retained_records ||
-                            size > addon::k_max_session_chat_retained_bytes - m_retained_bytes)
-                        {
-                            invalidate("native_chat_retained_window_capacity"); return;
-                        }
-                        m_retained_bytes += size;
-                        m_retained.push_back(event);
+                        m_retained.push_back(addon::serialize_json(event));
                         for (const auto& [id, stream] : m_streams) {
                             if (stream->channel->closed() || stream->channel->unavailable_reason()) stream->projection.reset();
                             else if (stream->projection) stream->projection->event(event);
@@ -309,8 +310,7 @@ private:
     std::atomic<bool> m_stopping = false;
     std::thread m_reader;
     std::map<std::string, std::shared_ptr<Stream>> m_streams;
-    std::vector<Json> m_retained;
-    std::size_t m_retained_bytes = 0;
+    std::vector<std::string> m_retained; // Each event as JSON text, which takes less memory than its values.
 };
 
 } // namespace
