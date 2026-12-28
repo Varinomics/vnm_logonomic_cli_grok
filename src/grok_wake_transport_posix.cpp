@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <utility>
@@ -350,10 +351,14 @@ public:
 
     void wait(std::optional<Clock::time_point>) override
     {
-        // Keep checking children and private requests at the usual cadence.
-        // A ready native socket needs no delay between batches of one line.
-        pollfd native{m_control_channel.get(), POLLIN, 0};
-        (void)::poll(&native, 1, 10);
+        // Wake on either input. A partial private request can fill a small
+        // local socket thousands of times before the native peer sees it.
+        // Only watch the listener while the request slot is free.
+        pollfd inputs[] = {
+            {m_control_channel.get(), POLLIN, 0},
+            {m_client.get() >= 0 ? m_client.get() : m_listener.get(), POLLIN, 0}
+        };
+        (void)::poll(inputs, std::size(inputs), 10);
     }
 
     Wake_poll poll() override
@@ -654,7 +659,11 @@ Wake_channel_result exchange_wake_request(
                 return result;
             }
         }
-        if (wait_for_cancel(10)) return result;
+        // Let the socket wake us as soon as its peer makes room or replies.
+        // The loop still checks cancellation and the idle deadline every turn.
+        pollfd pending{channel.get(), 0, 0};
+        pending.events = offset < message.size() ? POLLOUT : POLLIN;
+        (void)::poll(&pending, 1, 10);
     }
     return result;
 }

@@ -169,7 +169,7 @@ grok::Wake_poll await_request(Fixture& fixture)
         auto value = fixture.m_runtime->poll();
         if (value.request.has_value()) return value;
         require(!value.exit_code.has_value(), "native fixture remains alive");
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        fixture.m_runtime->wait(deadline);
     }
     throw std::runtime_error("private request timeout");
 }
@@ -259,6 +259,7 @@ void uncertain_delivery_contract(const std::string& executable)
     context.cancel();
     const auto response = result.get();
     require(response.request_written && !response.response.has_value(), "cancel after send preserves uncertainty");
+    require(!fixture.m_runtime->request_connected(), "a departed caller still appeared live before dispatch");
     const auto deadline = Clock::now() + std::chrono::seconds(2);
     bool disconnected = false;
     while (Clock::now() < deadline && !disconnected) {
@@ -268,13 +269,27 @@ void uncertain_delivery_contract(const std::string& executable)
     require(disconnected, "server sees cancelled client departure");
 
     // Both the complete request and EOF arrive before the first accept.
+    // Darwin can discard the closed socket during setup. In either case
+    // only the following live request may reach the writer.
     bool sent = false;
     const auto cancelled = grok::exchange_wake_request(fixture.m_token, R"({"operation":"chat-submit"})",
         [&](int) { return sent; }, [&](const auto& write) { return sent = write(); });
     require(cancelled.request_written && !cancelled.response, "queued mutation did not leave before dispatch");
     const auto queued = fixture.m_runtime->poll();
-    require(queued.request_disconnected || (queued.request && !fixture.m_runtime->request_connected()),
+    require(!queued.request || !fixture.m_runtime->request_connected(),
         "a cancelled queued mutation could start a native line");
+
+    // Drive both directions through the same readiness waits as the bridge
+    // and adapter, with a message spanning many local socket buffers.
+    Test_context followup;
+    const auto message = R"({"text":")" + std::string(grok::test::k_form_bytes, 'a') + R"("})";
+    auto next = std::async(std::launch::async, [&] {
+        return grok::exchange_wake_request(fixture.m_token, message, followup);
+    });
+    require(await_request(fixture).request == message && fixture.m_runtime->request_connected(),
+        "the live request following cancellation was lost or displaced");
+    fixture.m_runtime->reply(message);
+    require(next.get().response == message, "the live caller lost its complete private reply");
 }
 
 void termination_during_drain(const std::string& executable)
