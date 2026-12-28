@@ -62,6 +62,9 @@ std::string observation(const std::string& nonce)
 class Scripted_runtime : public grok::Wake_runtime
 {
 public:
+    bool request_connected() const override { return false; }
+    bool write_chat(std::string_view) override { throw std::runtime_error("attention committed a chat mutation"); }
+
     bool write_control(std::string_view bytes) override
     {
         const auto query = json::parse(bytes);

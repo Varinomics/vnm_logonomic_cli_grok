@@ -103,6 +103,9 @@ bool Chat_native::pending() const { return m_pending.has_value(); }
 
 void Chat_native::finish(Json result)
 {
+    // A prepared line still belongs to this request until take_write().
+    // In particular, tick() can expire the request between preparation and dispatch.
+    m_write.clear();
     const bool first_reader = m_pending && m_pending->first_reader;
     const bool admitted     = first_reader && j::member(result, "available") == Json(true);
     if (first_reader && !admitted) {
@@ -265,24 +268,29 @@ void Chat_native::request(const Json& request)
             {"id", native_request->native_id}, {"result", *answer}}));
     }
     if (!fits_grok(m_write)) {
-        m_write.clear();
         mutation(disposition("rejected", addon::reason::k_payload_too_large));
-        return;
     }
-    if (operation == "chat-respond") {
-        m_claims.emplace(j::text(payload, "request_id"), stream_id + operation_id);
-    }
+}
+
+bool Chat_native::has_mutation_write() const
+{
+    return !m_write.empty() && m_pending &&
+        (m_pending->operation == "chat-submit" || m_pending->operation == "chat-respond");
 }
 
 std::string Chat_native::take_write()
 {
+    const bool committing = has_mutation_write();
     auto bytes = std::exchange(m_write, {});
     if (bytes.empty()) return bytes;
     // The stdio client consumes the delimiter before forwarding the payload.
     bytes += '\n';
-    if (m_pending && (m_pending->operation == "chat-submit" || m_pending->operation == "chat-respond")) {
+    if (committing) {
         m_pending->dispatched = true;
         if (m_pending->operation == "chat-respond") {
+            const auto& payload = m_pending->payload;
+            m_claims.emplace(j::text(payload, "request_id"),
+                j::text(payload, "stream_id") + j::text(payload, "operation_id"));
             // ACP reverse responses have no winner acknowledgement. Neither
             // socket write nor a later disappearance proves this answer won.
             mutation(disposition("uncertain", "native_chat_response_unconfirmed"));

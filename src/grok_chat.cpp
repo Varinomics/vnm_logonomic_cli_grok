@@ -176,9 +176,10 @@ private:
         const auto request = j::object({{"operation", Json(std::move(operation))}, {"token", Json(m_token)},
             {"consumer", Json(m_consumer)}, {"native_instance", Json(m_instance)}, {"payload", std::move(payload)}});
         Exchange result;
+        const auto reader = m_admission.lock();
         const auto response = exchange_wake_request(m_token, addon::serialize_json(request), [&](int delay) {
             return m_stopping.load() || cancelled(delay);
-        }, dispatch, first_reader ? &result.reader : nullptr);
+        }, dispatch, first_reader ? &result.reader : nullptr, reader.get());
         result.written = response.request_written;
         if (!response.response) {
             if (!m_instance.empty() && !cancelled(0) && !m_stopping.load() && (!dispatch || response.request_written))
@@ -271,6 +272,7 @@ private:
         if (m_reader.joinable()) return;
         // The lifetime of the thread, including all its failure returns, owns
         // the admission handle. A closed view still has a draining reader.
+        m_admission = reader;
         m_reader = std::thread([this](Chat_reader_handle) {
             const Cancel cancelled = [this](int delay) {
                 if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
@@ -316,6 +318,7 @@ private:
     std::string m_cursor = "0";
     std::timed_mutex m_io;
     std::atomic<bool> m_stopping = false;
+    std::weak_ptr<Chat_reader_endpoint> m_admission;
     std::thread m_reader;
     std::map<std::string, std::shared_ptr<Stream>> m_streams;
     std::vector<std::string> m_retained; // Each event as JSON text, which takes less memory than its values.

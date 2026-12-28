@@ -127,6 +127,37 @@ struct Protocol
     }
 };
 
+void cancelled_before_dispatch(const std::vector<Json>& interactions)
+{
+    Protocol fixture;
+    fixture.open();
+    fixture.native.receive(interactions[0]);
+    fixture.native.receive(interactions[1]);
+    const auto request = grok::chat_request(interactions[1]).value();
+    auto answer = j::object({{"stream_id", Json(fixture.stream)}, {"operation_id", Json(addon::random_nonce_hex())},
+        {"request_id", Json(request.request.id)}, {"revision", Json(1)}, {"kind", Json("answer")},
+        {"response", parse(R"({"decision":"allow"})")}});
+    fixture.request("chat-respond", answer);
+    // The bridge ticks between preparing a native line and handing it to the writer.
+    std::this_thread::sleep_for(std::chrono::seconds(4));
+    fixture.native.tick();
+    const auto expired = fixture.reply();
+    require(j::text(expired, "disposition") == "unavailable" && j::text(expired, "reason") == "native_chat_timeout",
+        "expired answer claimed dispatch");
+    require(fixture.native.take_write().empty(), "an expired answer left a native line ready for dispatch");
+    fixture.request("chat-respond", answer);
+    require(fixture.reply() == expired && fixture.native.take_write().empty(), "expired answer replay changed");
+
+    answer.set("operation_id", Json(addon::random_nonce_hex()));
+    fixture.request("chat-respond", answer);
+    fixture.native.abandon();
+    require(fixture.native.take_write().empty() && !fixture.native.take_reply(), "abandoned answer escaped");
+    answer.set("operation_id", Json(addon::random_nonce_hex()));
+    fixture.request("chat-respond", answer);
+    require(!fixture.native.take_write().empty() && j::text(fixture.reply(), "disposition") == "uncertain",
+        "a cancelled caller claimed the unsubmitted answer");
+}
+
 void native_protocol(const std::vector<Json>& interactions)
 {
     Protocol fixture;
@@ -510,6 +541,7 @@ int main(int argc, char** argv)
         a_conversation_of_any_length();
         media_boundaries();
         projection(interactions);
+        cancelled_before_dispatch(interactions);
         std::cout << "Grok native protocol and projection fixtures passed; no stock runtime was executed.\n";
         return 0;
     }

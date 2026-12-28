@@ -338,7 +338,7 @@ public:
     bool initialize_io()
     {
         if (!m_connect.valid() || !m_client_read.valid() || !m_client_write.valid() ||
-            !m_control_read.valid() || !m_control_write.valid() || !m_reader_read.valid())
+            !m_control_read.valid() || !m_control_write.valid() || !m_reader_read.valid() || !m_reader_write.valid())
         {
             return false;
         }
@@ -353,6 +353,7 @@ public:
         m_client_read.cancel();
         m_client_write.cancel();
         m_reader_read.cancel();
+        m_reader_write.cancel();
         m_control_read.cancel();
         m_control_write.cancel();
         if (job) TerminateJobObject(job.value, 0);
@@ -361,17 +362,15 @@ public:
         }
     }
 
-    bool write_control(std::string_view bytes) override
+    bool request_connected() const override
     {
-        if (m_closed) {
-            return false;
-        }
-        m_control_queue.emplace_back(bytes);
-        if (!m_control_write.active()) {
-            start_control_write();
-        }
-        return true;
+        // After the complete request the only legal inbound signal is EOF.
+        // Leave the actual disconnect and its cleanup to poll_client().
+        return m_client_read.active() && WaitForSingleObject(m_client_read.event(), 0) == WAIT_TIMEOUT;
     }
+
+    bool write_control(std::string_view bytes) override { return enqueue(bytes, false); }
+    bool write_chat(std::string_view bytes) override { return enqueue(bytes, true); }
 
     void wait(std::optional<Clock::time_point> deadline) override
     {
@@ -432,9 +431,15 @@ public:
             else {
                 progressed = true;
                 m_control_written += written->count;
-                if (m_control_written == m_control_queue.front().size()) {
+                if (m_control_written == m_control_queue.front().bytes.size()) {
                     m_control_queue.pop_front();
                     m_control_written = 0;
+                }
+                else if (m_reader && m_control_queue.front().committed) {
+                    // This indication has no receipt. Drop redundant progress
+                    // while a previous indication is still being written.
+                    (void)m_reader_write.take();
+                    if (!m_reader_write.active()) m_reader_write.write(m_reader.value, k_native_progress);
                 }
                 if (!m_control_queue.empty()) {
                     start_control_write();
@@ -442,6 +447,7 @@ public:
             }
         }
         if (m_reader_read.take()) {
+            m_reader_write.cancel();
             m_reader.reset();
             result.reader_disconnected = true;
         }
@@ -473,8 +479,8 @@ public:
         if (!m_closed && WaitForSingleObject(control.value, 0) != WAIT_TIMEOUT) {
             close_control(result);
         }
-        // A receipt transfers the remaining native write to the bridge. A
-        // waiting caller can see progress but cannot dispatch or cancel that line.
+        // A waiting caller can see movement but cannot dispatch or cancel
+        // the previous native line, even if its owner left before the receipt.
         if (m_request_state == Request_state::WAITING && !m_client_write.active()) {
             if (!m_control_write.active()) {
                 result.request = std::exchange(m_request, {});
@@ -507,15 +513,29 @@ public:
 private:
     enum class Request_state { READING, WAITING, DISPATCHED };
 
+    struct Native_line
+    {
+        std::string bytes;
+        bool committed;
+    };
+
     Handle listener(bool first_instance) const
     {
         return create_owned_pipe(m_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
             first_instance);
     }
 
+    bool enqueue(std::string_view bytes, bool committed)
+    {
+        if (m_closed) return false;
+        m_control_queue.push_back({std::string(bytes), committed});
+        if (!m_control_write.active()) start_control_write();
+        return true;
+    }
+
     void start_control_write()
     {
-        const auto piece = std::string_view(m_control_queue.front()).substr(m_control_written, k_piece_bytes);
+        const auto piece = std::string_view(m_control_queue.front().bytes).substr(m_control_written, k_piece_bytes);
         m_control_piece = piece.size();
         m_control_write.write(input.value, piece);
         m_write_deadline = Clock::now() + k_native_wait;
@@ -535,7 +555,10 @@ private:
 
     void disconnect_client(Wake_poll& result)
     {
-        if (m_request_state == Request_state::DISPATCHED && !m_reply_size && m_control_write.active()) {
+        if (m_request_state == Request_state::DISPATCHED && !m_reply_size && m_control_write.active() &&
+            std::none_of(m_control_queue.begin(), m_control_queue.end(),
+                [](const auto& line) { return line.committed; }))
+        {
             close_control(result);
         }
         m_client_read.cancel();
@@ -619,7 +642,8 @@ private:
 
     std::wstring m_name;
     Handle m_reader;
-    Pipe_operation m_connect, m_client_read, m_client_write, m_reader_read, m_control_read, m_control_write;
+    Pipe_operation m_connect, m_client_read, m_client_write, m_reader_read, m_reader_write;
+    Pipe_operation m_control_read, m_control_write;
     bool m_connected = false;
     Request_state m_request_state = Request_state::READING;
     bool m_retain_reader = false;
@@ -630,7 +654,7 @@ private:
     std::size_t m_control_piece = 0;
     std::string m_request;
     std::string m_pending_output;
-    std::deque<std::string> m_control_queue;
+    std::deque<Native_line> m_control_queue;
     Clock::time_point m_client_deadline;
     Clock::time_point m_write_deadline;
 };
@@ -639,6 +663,19 @@ private:
 struct Chat_reader_endpoint
 {
     Handle pipe;
+    Pipe_operation progress;
+
+    bool drain_progress()
+    {
+        bool moved = false;
+        if (!progress.active()) progress.read(pipe.value, k_native_progress.size());
+        while (const auto read = progress.take()) {
+            if (read->error != ERROR_SUCCESS || progress.received(*read) != k_native_progress) break;
+            moved = true;
+            progress.read(pipe.value, k_native_progress.size());
+        }
+        return moved;
+    }
 };
 
 std::unique_ptr<Wake_runtime> start_wake_runtime(const std::string& token, const std::vector<std::string>& native_argv)
@@ -681,14 +718,21 @@ std::unique_ptr<Wake_runtime> start_wake_runtime(const std::string& token, const
 }
 
 Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader,
+    Chat_reader_endpoint* progress)
 {
     Wake_channel_result result;
     const auto name = pipe_name(token);
     if (name.empty()) return result;
     Handle pipe;
+    if (progress) (void)progress->drain_progress();
     auto deadline = Clock::now() + k_request_wait;
-    while (Clock::now() < deadline && !wait_for_cancel(0)) {
+    const auto waiting = [&] {
+        if (wait_for_cancel(0)) return false;
+        if (progress && progress->drain_progress()) deadline = Clock::now() + k_request_wait;
+        return Clock::now() < deadline;
+    };
+    while (waiting()) {
         pipe.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
         if (pipe) break;
         if (GetLastError() != ERROR_PIPE_BUSY) return result;
@@ -707,7 +751,7 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
         return result.request_written;
     };
     if (!(dispatch ? dispatch(write) : write())) return result;
-    while (!written && Clock::now() < deadline && !wait_for_cancel(0)) {
+    while (!written && waiting()) {
         written = operation.take();
         if (!written) wait_for_cancel(10);
     }
@@ -715,7 +759,7 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
     std::string response;
     deadline = Clock::now() + k_request_wait;
     operation.read(pipe.value, k_piece_bytes);
-    while (Clock::now() < deadline && !wait_for_cancel(0)) {
+    while (waiting()) {
         const auto read = operation.take();
         if (!read) {
             wait_for_cancel(10);
@@ -724,11 +768,13 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
         if (read->error != ERROR_SUCCESS && read->error != ERROR_MORE_DATA) return result;
         response.append(private_reply_data(operation.received(*read), response.empty()));
         if (read->error == ERROR_SUCCESS && !response.empty()) {
-            result.response = std::move(response);
             if (reader) {
-                *reader = std::make_shared<Chat_reader_endpoint>();
-                (*reader)->pipe = std::move(pipe);
+                auto endpoint = std::make_shared<Chat_reader_endpoint>();
+                if (!endpoint->progress.valid()) return result;
+                endpoint->pipe = std::move(pipe);
+                *reader = std::move(endpoint);
             }
+            result.response = std::move(response);
             return result;
         }
         deadline = Clock::now() + k_request_wait;

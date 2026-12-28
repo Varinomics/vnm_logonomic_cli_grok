@@ -163,14 +163,26 @@ retains its original stream/operation identity. Source loss after dispatch is
 uncertain, and neither a queued write nor a disappearing request is relabelled
 as successful completion.
 
-On Windows the bridge continues writing a dispatched reverse response after
-the adapter receives its uncertain receipt and closes that request pipe. The
-next private caller may connect while it drains, but dispatch waits until
-the native line finishes. On POSIX the native write runs before the receipt.
-The adapter and bridge ship together. Their private transport may send empty
-records ahead of a reply as native writes make progress. The adapter discards
-these records immediately and renews the private read deadline. A failed or
-stalled native write still ends control of that connection.
+Immediately before handing a prompt or answer to the native writer, the
+bridge checks for caller departure. A cancelled or expired request observed
+at that point leaves no pending line. Once committed, the bridge finishes
+the line even if the caller leaves before its receipt. A native failure or
+stall still ends control. The writer needs a successful send on POSIX or a
+completed piece of up to 64 KiB on Windows within each 250 ms wait.
+
+The four-second submission deadline includes writing time. On Windows the
+bridge continues checking admission during a write. POSIX finishes the write
+and processes any buffered acknowledgement before checking admission again.
+A long write can therefore return uncertain even if the line later reaches
+Grok. Later events still appear in chat and cannot revise a settled receipt.
+
+The adapter and bridge ship together. Empty records before a private reply
+indicate completed native writes. During a multi-piece chat write the bridge
+also signals movement on the admitted reader's original connection. A chat
+exchange discards old indications before waiting and uses new ones to renew
+its six-second idle wait, including while another caller has the request
+slot. These one-way signals carry no content and require no acknowledgement.
+The bridge still observes reader departure independently of any request.
 
 Question free-text/annotation controls and plan interview/chat controls stay in
 the original TUI; chat exposes the native listed-choice and plan-decision paths.
@@ -187,6 +199,12 @@ custody. No new TCP listener or Node sidecar is installed. Alongside the retaine
 reader connection, the bridge serves one private request at a time per launch.
 SDK channels multiplex host observes. The short held event read yields to native
 lifecycle hook delivery and mutations.
+
+Other operations can still report busy or unavailable if they cannot obtain
+the adapter's I/O lock during a drain. A locally closed view stays closed
+even if the bridge could not receive its close request. Independent wake
+requests have their own waits. A written notification without a receipt
+remains uncertain.
 
 The private endpoint reads each message in pieces. Grok's
 [stdio client](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-pager-bin/src/main.rs#L1192-L1208)
@@ -221,7 +239,9 @@ The focused package tests cover the following paths.
 - `grok_wake_traffic_tests` checks a large native update before a wake write
   and before the queue acknowledgement, then inspects the session again.
 - `grok_delivery_tests` runs the packaged adapter and bridge against a local
-  peer with two views, a paced native form read and a stalled read.
+  peer with two views, paced and stalled reads, timely and late submission
+  confirmations and SDK cancellation after the first native read. It cancels
+  a pending submit on Windows and a pending form response on POSIX.
 - `grok_chat_tests`: native-protocol/projection fixtures for resident selection,
   event replay/idle behavior, admission/deduplication, request withdrawal,
   uncertainty, intact long Markdown, completion, structured resources and

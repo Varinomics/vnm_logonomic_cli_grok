@@ -202,18 +202,21 @@ std::optional<int> collect_exit(pid_t& child)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-bool write_bounded(int descriptor, std::string_view bytes, int waiting_client = -1)
+bool write_bounded(int descriptor, std::string_view bytes, int waiting_client = -1, int reader = -1)
 {
     std::size_t offset = 0;
     auto deadline = Clock::now() + k_write_wait;
-    while (offset < bytes.size() && Clock::now() < deadline) {
+    while (offset < bytes.size() && Clock::now() < deadline && !Wake_termination::requested()) {
         const ssize_t count = send_socket(descriptor, bytes.data() + offset, bytes.size() - offset);
         if (count > 0) {
             offset += static_cast<std::size_t>(count);
             deadline = Clock::now() + k_write_wait;
-            if (waiting_client >= 0 && offset < bytes.size()) {
-                // A departed caller cannot cancel an already started line.
-                (void)send_socket(waiting_client, k_native_progress.data(), k_native_progress.size());
+            if (offset < bytes.size()) {
+                // The reader can be waiting in the listen queue after the
+                // caller leaves. Neither nonblocking hint owns the write.
+                for (const int peer : {waiting_client, reader}) {
+                    if (peer >= 0) (void)send_socket(peer, k_native_progress.data(), k_native_progress.size());
+                }
             }
         }
         else
@@ -330,14 +333,20 @@ public:
     bool native_admitted() const { return m_native_admitted; }
     void fail_start() { m_start_failed = true; }
 
-    bool write_control(std::string_view bytes) override
+    bool request_connected() const override
     {
-        if (m_start_failed || m_control_channel.get() < 0) return false;
-        const bool written = write_bounded(m_control_channel.get(), bytes,
-            m_request_delivered ? m_client.get() : -1);
-        if (!written) m_control_channel.reset();
-        return written;
+        // A complete request may have been queued together with EOF.
+        // Leave the socket intact for the usual disconnect handling.
+        char byte;
+        ssize_t count;
+        do {
+            count = ::recv(m_client.get(), &byte, 1, MSG_PEEK);
+        } while (count < 0 && errno == EINTR);
+        return count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     }
+
+    bool write_control(std::string_view bytes) override { return write_native(bytes, -1); }
+    bool write_chat(std::string_view bytes) override { return write_native(bytes, m_reader.get()); }
 
     void wait(std::optional<Clock::time_point>) override
     {
@@ -404,6 +413,15 @@ public:
     }
 
 private:
+    bool write_native(std::string_view bytes, int reader)
+    {
+        if (m_start_failed || m_control_channel.get() < 0) return false;
+        const bool written = write_bounded(m_control_channel.get(), bytes,
+            m_request_delivered ? m_client.get() : -1, reader);
+        if (!written) m_control_channel.reset();
+        return written;
+    }
+
     void read_control(Wake_poll& result)
     {
         std::array<char, 4096> buffer{};
@@ -445,7 +463,8 @@ private:
     void read_request(Wake_poll& result)
     {
         if (m_client.get() < 0) return;
-        if (Clock::now() >= m_client_deadline) {
+        // Once the request has arrived, its protocol owns the reply deadline.
+        if (!m_request_delivered && Clock::now() >= m_client_deadline) {
             disconnect_request(result);
             return;
         }
@@ -504,6 +523,20 @@ private:
 struct Chat_reader_endpoint
 {
     Descriptor socket;
+
+    bool drain_progress() const
+    {
+        std::array<char, 4096> buffer;
+        bool moved = false;
+        for (;;) {
+            const auto count = ::recv(socket.get(), buffer.data(), buffer.size(), 0);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return moved;
+            const std::string_view data(buffer.data(), static_cast<std::size_t>(count));
+            if (!private_reply_data(data, true).empty()) return moved;
+            moved = true;
+        }
+    }
 };
 
 std::unique_ptr<Wake_runtime> start_wake_runtime(
@@ -542,27 +575,40 @@ int run_standalone_native(const std::vector<std::string>& native_argv)
 
 Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader,
+    Chat_reader_endpoint* progress)
 {
     Wake_channel_result result;
     if (!valid_token(token) || wait_for_cancel(0)) return result;
     const auto directory = runtime_directory(token);
     const auto path = directory + "/control.sock";
     if (!private_path(directory, true) || !private_path(path, false)) return result;
-    Descriptor channel(open_socket());
-    if (channel.get() < 0) return result;
+    if (progress) (void)progress->drain_progress();
+    auto deadline = Clock::now() + k_client_wait;
+    const auto waiting = [&] {
+        if (wait_for_cancel(0)) return false;
+        if (progress && progress->drain_progress()) deadline = Clock::now() + k_client_wait;
+        return Clock::now() < deadline;
+    };
+    Descriptor channel;
     const auto address = socket_address(path);
-    const int connected = ::connect(channel.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address));
-    if (connected != 0) return result;
+    for (;;) {
+        channel.reset(open_socket());
+        if (channel.get() < 0) return result;
+        if (::connect(channel.get(), reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0) break;
+        // A full local listen queue can outlast the caller of a committed
+        // line. No request bytes have been sent while waiting for a slot.
+        if (!progress || (errno != EAGAIN && errno != EWOULDBLOCK) ||
+            wait_for_cancel(10) || !waiting()) return result;
+    }
     if (!same_user(channel.get())) return result;
 
     std::string message(request);
     if (message.empty() || message.back() != '\n') message += '\n';
     std::size_t offset = 0;
     std::string response;
-    auto deadline = Clock::now() + k_client_wait;
     std::array<char, 65536> buffer{};
-    while (Clock::now() < deadline && !wait_for_cancel(0)) {
+    while (waiting()) {
         if (offset < message.size()) {
             ssize_t count = 0;
             const auto write = [&] {

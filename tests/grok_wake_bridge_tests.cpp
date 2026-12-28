@@ -56,6 +56,9 @@ class Scripted_runtime : public grok::Wake_runtime
 public:
     explicit Scripted_runtime(Scenario& scenario) : m_scenario(scenario) {}
 
+    bool request_connected() const override { return false; }
+    bool write_chat(std::string_view) override { throw std::runtime_error("wake committed a chat mutation"); }
+
     bool write_control(std::string_view bytes) override
     {
         const auto query = json_util::parse(bytes);

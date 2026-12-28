@@ -7,23 +7,44 @@
 #include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/session_wake.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 namespace grok::test {
 namespace addon = logonomic::cli_addon;
+namespace fs = std::filesystem;
 namespace j = addon::json;
+
+std::string fixture_variable(const char* name)
+{
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t count = 0;
+    if (_dupenv_s(&value, &count, name) != 0) throw std::runtime_error("could not read fixture environment");
+    const std::unique_ptr<char, decltype(&std::free)> owner(value, std::free);
+#else
+    const auto* value = std::getenv(name);
+#endif
+    return value ? value : "";
+}
+
 namespace {
 
+using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
-constexpr std::size_t k_form_bytes = 8 * 1024 * 1024;
-constexpr auto k_session = "native-session";
-constexpr auto k_delivered = "Native form received";
+constexpr auto k_session   = "native-session";
+constexpr auto k_submitted = "Native prompt received";
 
 void check(bool condition, const std::string& message)
 {
@@ -44,21 +65,120 @@ void update(const std::string& text)
         R"("content":{"type":"text","text":")" << text << R"("}}}})" << std::endl;
 }
 
-void read_form()
+void confirm(const Json& prompt)
 {
-    // More than six seconds in total, but a full pipe piece every 60 ms.
+    const auto& meta = j::member(j::member(prompt, "params"), "_meta");
+    send(j::object({{"jsonrpc", Json("2.0")}, {"method", Json("_x.ai/queue/changed")},
+        {"params", j::object({{"sessionId", Json(k_session)}, {"runningPromptId", j::member(meta, "promptId")}})}}));
+}
+
+void environment(const char* name, const char* value)
+{
+#ifdef _WIN32
+    check(_putenv_s(name, value) == 0, "could not set fixture environment");
+#else
+    check(::setenv(name, value, 1) == 0, "could not set fixture environment");
+#endif
+}
+
+// The bridge cannot relay a native update while writing synchronously on POSIX.
+// Signal the first actual read independently of either private connection.
+fs::path checkpoints()
+{
+    const auto run = fixture_variable("GROK_TEST_RUN");
+    return run.empty() ? fs::path{} : fs::temp_directory_path() / ("grok-delivery-" + run);
+}
+
+class Trial
+{
+public:
+    Trial()
+    {
+        environment("GROK_TEST_RUN", addon::random_nonce_hex().c_str());
+        m_path = checkpoints();
+        check(fs::create_directory(m_path), "fixture directory already exists");
+    }
+
+    ~Trial()
+    {
+        std::error_code error;
+        for (const auto* marker : {"first", "read", "drained", "settled"}) {
+            fs::remove(m_path / marker, error);
+        }
+        fs::remove(m_path, error);
+    }
+
+    Trial(const Trial&) = delete;
+    Trial& operator=(const Trial&) = delete;
+
+private:
+    fs::path m_path;
+};
+
+bool wait_for(const fs::path& marker, std::chrono::milliseconds timeout)
+{
+    const auto deadline = Clock::now() + timeout;
+    while (!fs::exists(marker) && Clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    return fs::exists(marker);
+}
+
+void read_delivery(std::string_view traffic)
+{
+    const auto path = checkpoints();
+    const auto pace = traffic == "submit" ? 5ms : 60ms;
     std::string line;
     std::array<char, 65536> buffer{};
+    Clock::time_point first;
+    Clock::time_point previous;
+    auto longest = 0ms;
     while (line.size() < k_form_bytes) {
         std::cin.read(buffer.data(), buffer.size());
-        check(std::cin.good(), "short native answer");
+        const auto now = Clock::now();
+        if (line.empty()) {
+            first = now;
+            if (std::cin.good() && !path.empty()) {
+                check(fs::create_directory(path / "first"), "native delivery repeated");
+            }
+        }
+        else {
+            longest = std::max(longest, std::chrono::duration_cast<std::chrono::milliseconds>(now - previous));
+        }
+        previous = now;
+        if (!std::cin.good()) {
+            break;
+        }
         line.append(buffer.data(), buffer.size());
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        std::this_thread::sleep_for(pace);
     }
     std::string tail;
     std::getline(std::cin, tail);
+    if (!path.empty()) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - first);
+        std::ofstream(path / "read") << line.size() << ' ' << elapsed.count() << ' ' << longest.count();
+        fs::create_directory(path / "drained");
+    }
+    check(std::cin.good(), "short or unterminated native line");
     const auto frame = parse_message(line + tail);
-    check(frame && j::member(*frame, "id") == Json(34), "native answer identity changed");
+    check(frame && j::text(*frame, "jsonrpc") == "2.0", "invalid native line");
+    if (traffic.starts_with("submit")) {
+        const auto& params = j::member(*frame, "params");
+        const auto& prompt = j::member(params, "prompt");
+        check(j::text(*frame, "method") == "session/prompt" && j::text(params, "sessionId") == k_session,
+            "native prompt identity changed");
+        check(prompt.is_array() && prompt.as_array().size() == 1, "expected one native input");
+        const auto& input = prompt.as_array().front();
+        check(j::text(input, "type") == "text" && j::text(input, "text") == std::string(k_form_bytes, 'a'),
+            "native prompt bytes changed");
+        if (traffic == "submit-late") {
+            check(wait_for(path / "settled", 6s), "missing initial submit receipt");
+        }
+        confirm(*frame);
+        update(k_submitted);
+        return;
+    }
+    check(!frame->find("method") && j::member(*frame, "id") == Json(34), "native answer identity changed");
     const auto& result = j::member(j::member(*frame, "result"), "result");
     check(j::text(result, "outcome") == "accept" &&
         j::text(j::member(result, "content"), "text") == std::string(k_form_bytes, 'a'),
@@ -143,15 +263,103 @@ struct View
                     form = change.request.id;
                     return "form";
                 }
-                if (change.kind == addon::Session_chat_change_kind::UPSERT && change.record.text == k_delivered) {
-                    return "delivered";
+                if (change.kind == addon::Session_chat_change_kind::UPSERT &&
+                    (change.record.text == k_delivered || change.record.text == k_submitted))
+                {
+                    return change.record.text;
                 }
             }
         }
     }
 };
 
-void answer(const std::string& package, const addon::Session_wake_target& launch, bool stalled)
+Json mutation(const View& view, bool submit)
+{
+    const auto operation = addon::random_nonce_hex();
+    if (submit) {
+        return addon::encode_session_chat_submit_request({view.stream, operation,
+            {{addon::Session_chat_input_kind::TEXT, std::string(k_form_bytes, 'a'), {}, {}}}, {}});
+    }
+    return addon::encode_session_chat_respond_request({
+        view.stream, operation, view.form, 1, addon::Session_chat_response_kind::ANSWER,
+        j::object({{"text", Json(std::string(k_form_bytes, 'a'))}})});
+}
+
+std::pair<addon::Host_outcome, Clock::time_point> deliver(
+    addon::Host_simulator& host,
+    const char*            operation,
+    const Json&            payload,
+    std::string_view       traffic)
+{
+    const auto before = Clock::now();
+    const auto id = host.invoke({"session-chat", 2}, operation, payload, addon::k_session_chat_deadline_ms);
+    const auto path    = checkpoints();
+    const bool cancel  = traffic.ends_with("-cancel");
+    const bool pending = cancel || traffic.starts_with("submit");
+    if (pending) {
+        while (!fs::exists(path / "first")) {
+            check(Clock::now() - before < 10s && !host.wait_outcome(id, 5),
+                "expected native consumption with a pending invocation");
+        }
+    }
+    const auto first = Clock::now();
+    if (cancel) {
+        host.cancel(id);
+    }
+    const auto receipt = host.wait_outcome(id, cancel ? addon::limits::k_cancel_grace_ms : 20000);
+    const auto settled = Clock::now();
+    if (traffic == "submit-late") {
+        fs::create_directory(path / "settled");
+    }
+    check(receipt.has_value(), "no terminal outcome for chat mutation");
+    std::cout << operation << ' ' << addon::host_status_name(receipt->status)
+        << ' ' << addon::serialize_json(receipt->payload)
+        << " in " << std::chrono::duration_cast<std::chrono::milliseconds>(settled - before).count()
+        << " ms, " << std::chrono::duration_cast<std::chrono::milliseconds>(settled - first).count()
+        << " ms after " << (cancel ? "cancellation" : pending ? "first read" : "invoke") << std::endl;
+    if (cancel) {
+        check(settled - first < std::chrono::milliseconds(addon::limits::k_cancel_grace_ms),
+            "cancellation exceeded the SDK grace period");
+    }
+    if (traffic == "submit") {
+        check(settled - first < 4s, "timely confirmation missed the native admission deadline");
+    }
+#ifdef _WIN32
+    // POSIX resumes its admission checks only on return from the native write.
+    if (traffic == "submit-late") {
+        check(settled - first >= 3s && settled - first < 6s, "progress changed the native admission deadline");
+    }
+#endif
+    return {*receipt, settled};
+}
+
+bool drained(std::string_view traffic, Clock::time_point settled)
+{
+    const auto path = checkpoints();
+    if (!wait_for(path / "drained", 12s)) {
+        std::cout << "no completed native read after the first piece" << std::endl;
+        return false;
+    }
+    std::size_t bytes  = 0;
+    long long duration = 0;
+    long long gap      = 0;
+    check(bool(std::ifstream(path / "read") >> bytes >> duration >> gap), "missing native read sample");
+    std::cout << "native payload pieces " << bytes << " bytes in " << duration
+        << " ms, longest read gap " << gap << " ms" << std::endl;
+    if (bytes != k_form_bytes) {
+        return false;
+    }
+    check(gap < 250, "inconclusive delivery sample, a native read gap reached the writer stall budget");
+    if (traffic != "submit") {
+        check(duration > 6000, "native read did not span the private idle budget");
+    }
+    if (traffic.ends_with("-cancel")) {
+        check(Clock::now() - settled > 6s, "cancellation left less than a full idle window to drain");
+    }
+    return true;
+}
+
+void chat(const std::string& package, const addon::Session_wake_target& launch, std::string_view traffic)
 {
     addon::Simulator_options options;
     options.package_directory      = addon::path_from_utf8(package);
@@ -163,58 +371,86 @@ void answer(const std::string& package, const addon::Session_wake_target& launch
     check(started, "package failed to start " + failure.reason_code);
     const addon::Session_chat_target target{launch.provider_session_id, launch.working_directory,
         launch.launcher_argv, launch.launch_environment, launch.correlation, launch.binding};
+    const bool submit = traffic.starts_with("submit");
     std::array<View, 2> views;
     for (auto& view : views) {
         const auto opened = invoke(host, "open", addon::encode_session_chat_open_request({target, view.stream, k_session}));
         check(j::member(opened.payload, "available") == Json(true), "adapter could not open the native session");
-        check(view.read(host) == "form", "adapter did not publish the guarded form");
+        if (!submit) {
+            check(view.read(host) == "form", "adapter did not publish the guarded form");
+        }
     }
-    check(views[0].form == views[1].form, "views did not receive the same native form");
-    const auto before = Clock::now();
-    const auto receipt = invoke(host, "respond", addon::encode_session_chat_respond_request({
-        views[0].stream, addon::random_nonce_hex(), views[0].form, 1, addon::Session_chat_response_kind::ANSWER,
-        j::object({{"text", Json(std::string(k_form_bytes, 'a'))}})}));
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - before);
-    check(j::text(receipt.payload, "disposition") == "uncertain", "unacknowledged answer lost its uncertainty");
-    const auto first  = views[0].read(host);
-    const auto second = views[1].read(host);
+    if (!submit) {
+        check(views[0].form == views[1].form, "views did not receive the same native form");
+    }
+    const auto operation = submit ? "submit" : "respond";
+    const auto payload   = mutation(views[0], submit);
+    const auto [receipt, settled] = deliver(host, operation, payload, traffic);
+    const auto complete = traffic != "stalled" && drained(traffic, settled);
+    const auto first    = views[0].read(host);
+    const auto second   = views[1].read(host);
+    if (complete) {
+        const auto repeated = invoke(host, operation, payload);
+        check(repeated.status == receipt.status && repeated.payload == receipt.payload,
+            "the SDK revised a settled receipt");
+        if (!submit) {
+            const auto competing = invoke(host, operation, mutation(views[1], false));
+            check(j::text(competing.payload, "disposition") == "unavailable",
+                "another view could answer the same form");
+        }
+    }
     const auto listed = invoke(host, "list", addon::encode_session_chat_list_request({target, {}}));
     const auto ready  = inspect(launch);
-    std::cout << "form receipt in " << elapsed.count() << " ms, views " << first << " and " << second
+    std::cout << "views " << first << " and " << second
         << ", list " << addon::serialize_json(listed.payload) << ", following inspect " << ready << std::endl;
     int status = -1;
     check(host.shutdown(5000, &status) && status == 0, "adapter did not stop cleanly");
-    if (stalled) {
-        check(!ready && (first == "native_control_closed" || first == "native_control_write_failed") &&
-            second == first, "a stalled native write retained control");
+    const auto result = addon::decode_session_chat_mutation_result(receipt.payload, nullptr);
+    check(receipt.status == addon::Host_status::SUCCESS && result, "invalid mutation receipt");
+    if (traffic == "submit") {
+        check(result->disposition == addon::Session_chat_disposition::ACCEPTED && result->receipt,
+            "matching queue admission did not confirm the submission");
     }
     else {
-        check(ready, "the native peer did not receive the whole paced form");
-        check(first == "delivered" && second == first && j::member(listed.payload, "available") == Json(true),
-            "a progressing native form write retired the views");
+        check(result->disposition == addon::Session_chat_disposition::UNCERTAIN,
+            "unacknowledged chat mutation lost its uncertainty");
+        if (traffic == "submit-late") {
+            check(result->reason == "native_chat_timeout", "the unconfirmed caller lost its admission timeout");
+        }
+    }
+    const bool available = j::member(listed.payload, "available") == Json(true);
+    if (traffic == "stalled") {
+        check(!ready && !available && second == first &&
+            (first == "native_control_closed" || first == "native_control_write_failed"),
+            "a stalled native write retained control");
+    }
+    else {
+        check(complete, "committed native line did not finish");
+        check(ready && available, "list or inspect failed after the native drain");
+        check(first == (submit ? k_submitted : k_delivered) && second == first,
+            "a progressing native write retired the views");
     }
 }
 
-int exercise(const std::string& bridge, const std::string& peer, const std::string& package)
+int exercise(
+    const std::string&                 bridge,
+    const std::string&                 peer,
+    const std::string&                 package,
+    std::initializer_list<const char*> modes)
 {
-    const std::array<const char*, 2> modes = package.empty()
-        ? std::array{"before-write", "after-write"} : std::array{"paced", "stalled"};
     bool passed = true;
     for (const auto* mode : modes) {
         try {
             std::cout << mode << std::endl;
-#ifdef _WIN32
-            check(_putenv_s("GROK_TEST_TRAFFIC", mode) == 0, "could not set fixture traffic");
-#else
-            check(::setenv("GROK_TEST_TRAFFIC", mode, 1) == 0, "could not set fixture traffic");
-#endif
+            environment("GROK_TEST_TRAFFIC", mode);
+            Trial trial;
             with_bridge(bridge, peer, [&](const std::string& token) {
                 const auto target = observe(token, bridge, peer);
                 if (package.empty()) {
                     notification(target);
                 }
                 else {
-                    answer(package, target, std::string_view(mode) == "stalled");
+                    chat(package, target, mode);
                 }
             });
         }
@@ -250,6 +486,10 @@ int delivery_peer(const std::string& traffic, const std::function<void()>& initi
     for (std::string line; std::getline(std::cin, line);) {
         const auto query  = parse_message(line).value();
         const auto method = j::text(query, "method");
+        // After the one complete mutation, list and inspect fence any replay.
+        if (views == 2 && method != "_x.ai/sessions/list") {
+            return 2;
+        }
         Json result;
         if (method == "initialize") {
             result = j::parse(R"({"protocolVersion":1,"_meta":{"agentInstanceId":"fixture-leader"}})").value();
@@ -267,14 +507,12 @@ int delivery_peer(const std::string& traffic, const std::function<void()>& initi
             if (traffic == "after-write") {
                 update(std::string(56 * 1024 * 1024, 'x'));
             }
-            const auto& meta = j::member(j::member(query, "params"), "_meta");
-            send(j::object({{"jsonrpc", Json("2.0")}, {"method", Json("_x.ai/queue/changed")},
-                {"params", j::object({{"sessionId", Json(k_session)}, {"runningPromptId", j::member(meta, "promptId")}})}}));
+            confirm(query);
             continue;
         }
         else
         if (method == "_x.ai/session/info") {
-            if (++views == 1) {
+            if (++views == 1 && !traffic.starts_with("submit")) {
                 emit_form();
             }
             result = j::parse(R"({"result":{"sessionId":"native-session"}})").value();
@@ -293,7 +531,7 @@ int delivery_peer(const std::string& traffic, const std::function<void()>& initi
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 }
             }
-            read_form();
+            read_delivery(traffic);
         }
     }
     return 0;
@@ -301,7 +539,7 @@ int delivery_peer(const std::string& traffic, const std::function<void()>& initi
 
 int wake_traffic(const std::string& bridge, const std::string& peer)
 {
-    return exercise(bridge, peer, {});
+    return exercise(bridge, peer, {}, {"before-write", "after-write"});
 }
 
 int chat_traffic(const std::string& package, const std::string& peer)
@@ -311,10 +549,14 @@ int chat_traffic(const std::string& package, const std::string& peer)
         private_reply_data("\n", false) == "\n", "private progress changed the response body or its terminator");
 #ifdef _WIN32
     const auto bridge = "grok_session_bridge.exe";
+    // A Windows form receipt may already have won by the first native read.
+    const auto cancel = "submit-cancel";
 #else
     const auto bridge = "grok_session_bridge";
+    const auto cancel = "respond-cancel";
 #endif
-    return exercise(addon::path_to_utf8(addon::path_from_utf8(package) / "helpers" / bridge), peer, package);
+    return exercise(addon::path_to_utf8(addon::path_from_utf8(package) / "helpers" / bridge),
+        peer, package, {"paced", "stalled", "submit", "submit-late", cancel});
 }
 
 } // namespace grok::test

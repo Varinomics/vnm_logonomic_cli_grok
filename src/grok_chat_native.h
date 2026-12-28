@@ -35,6 +35,7 @@ public:
     void abandon();
     void close(std::string reason);
     void tick();
+    bool has_mutation_write() const;
     std::string take_write();
     std::optional<Reply> take_reply();
     bool pending() const;

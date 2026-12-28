@@ -134,7 +134,7 @@ int native_peer(const std::vector<std::string>& args)
     auto response_allowed = event(token, "response-allowed", true);
     auto prompt_seen = event(token, "prompt-seen");
     auto control_initialized = event(token, "control-initialized");
-    if (const auto* traffic = std::getenv("GROK_TEST_TRAFFIC")) {
+    if (const auto traffic = grok::test::fixture_variable("GROK_TEST_TRAFFIC"); !traffic.empty()) {
         return grok::test::delivery_peer(traffic, [&] { SetEvent(control_initialized.get()); });
     }
     for (std::string line; std::getline(std::cin, line);) {
@@ -255,12 +255,13 @@ HANDLE start_hidden(const std::string& executable, std::wstring arguments)
     return process.hProcess;
 }
 
-Json private_request(const std::string& token, const Json& request, grok::Chat_reader_handle* reader = nullptr)
+Json private_request(const std::string& token, const Json& request, grok::Chat_reader_handle* reader = nullptr,
+    grok::Chat_reader_endpoint* progress = nullptr)
 {
     const auto response = grok::exchange_wake_request(token, addon::serialize_json(request), [](int delay) {
         if (delay) { Sleep((DWORD)delay); }
         return false;
-    }, {}, reader);
+    }, {}, reader, progress);
     require(response.response.has_value(), "bridge exchange lost its response");
     const auto parsed = grok::parse_message(*response.response);
     require(parsed.has_value(), "bridge response was not JSON");
@@ -340,7 +341,7 @@ public:
         const auto result = private_request(m_token, json::object({
             {"operation", Json(operation)}, {"token", Json(m_token)}, {"consumer", Json(m_consumer)},
             {"native_instance", Json("fixture-leader")}, {"payload", std::move(payload)}}),
-            m_reader ? nullptr : &reader);
+            m_reader ? nullptr : &reader, m_reader.get());
         if (reader && json::member(result, "available") == Json(true)) {
             m_reader = std::move(reader);
         }
@@ -360,13 +361,17 @@ public:
         return request("chat-events", json::object({{"cursor", Json(cursor)}}));
     }
 
+    void stop_reader() { m_reader.reset(); }
+
 private:
     std::string m_token;
     std::string m_consumer;
     grok::Chat_reader_handle m_reader;
 };
 
-void answer_form(const std::string& bridge, const std::string& peer, bool drain)
+enum class After_receipt { DRAIN, STALL, LOSE_READER };
+
+void answer_form(const std::string& bridge, const std::string& peer, After_receipt action)
 {
     Session session(bridge, peer);
     session.initialize();
@@ -388,12 +393,24 @@ void answer_form(const std::string& bridge, const std::string& peer, bool drain)
 
     // The adapter closes the request pipe as soon as its receipt arrives.
     const auto receipt = chat.request("chat-respond", answer);
-    if (drain) {
+    if (action == After_receipt::LOSE_READER) {
+        chat.stop_reader();
+    }
+    if (action != After_receipt::STALL) {
         SetEvent(session.read_allowed.get());
     }
     require(json::text(receipt, "disposition") == "uncertain", "a form receipt claimed native acceptance");
+    if (action == After_receipt::LOSE_READER) {
+        const auto ready = session.exchange(session.request(false));
+        require(json::member(ready, "available") == Json(true) &&
+            WaitForSingleObject(session.form_received.get(), 0) == WAIT_OBJECT_0,
+            "reader loss interrupted a committed native form or disabled wake");
+        require(json::text(chat.events(), "reason") == "native_chat_reader_lost",
+            "the lost reader retained events from the drain");
+        return;
+    }
     const auto roster = chat.list();
-    if (!drain) {
+    if (action == After_receipt::STALL) {
         require(json::member(roster, "available") == Json(false) &&
             json::text(roster, "reason") == "native_control_closed",
             "a stalled native write left chat control available");
@@ -420,8 +437,62 @@ void answer_form(const std::string& bridge, const std::string& peer, bool drain)
 
 void form_delivery(const std::string& bridge, const std::string& peer)
 {
-    answer_form(bridge, peer, true);
-    answer_form(bridge, peer, false);
+    answer_form(bridge, peer, After_receipt::DRAIN);
+    answer_form(bridge, peer, After_receipt::STALL);
+    answer_form(bridge, peer, After_receipt::LOSE_READER);
+}
+
+void inspection_during_drain(const std::string& bridge, const std::string& peer)
+{
+    require(_putenv_s("GROK_TEST_TRAFFIC", "paced") == 0, "could not select paced native reads");
+    Session session(bridge, peer);
+    session.initialize();
+    require(_putenv_s("GROK_TEST_TRAFFIC", "") == 0, "could not clear paced native reads");
+    Chat_client chat{session.token};
+    const auto stream = addon::random_nonce_hex();
+    require(json::member(chat.open(stream), "available") == Json(true), "first view did not open");
+    const auto page   = chat.events();
+    const auto& lines = json::member(page, "events");
+    require(lines.is_array() && lines.as_array().size() == 2, "paced form guard was missing");
+    const auto form = grok::chat_request(lines.as_array().back()).value();
+    require(json::member(chat.open(addon::random_nonce_hex()), "available") == Json(true),
+        "second view did not open");
+    const auto receipt = chat.request("chat-respond", addon::encode_session_chat_respond_request({
+        stream, addon::random_nonce_hex(), form.request.id, 1, addon::Session_chat_response_kind::ANSWER,
+        json::object({{"text", Json(std::string(grok::test::k_form_bytes, 'a'))}})}));
+    require(json::text(receipt, "disposition") == "uncertain", "paced form claimed acceptance");
+
+    // Start the reader only after an independent caller has the request pipe.
+    std::promise<bool> started;
+    auto writing = started.get_future();
+    auto inspect = std::async(std::launch::async, [&] {
+        return grok::exchange_wake_request(session.token, addon::serialize_json(session.request(false)),
+            [](int delay) {
+                if (delay) Sleep((DWORD)delay);
+                return false;
+            }, [&](const std::function<bool()>& write) {
+                const bool sent = write();
+                started.set_value(sent);
+                return sent;
+            });
+    });
+    require(writing.wait_for(std::chrono::seconds(2)) == std::future_status::ready && writing.get(),
+        "inspection did not take the private slot");
+    const auto begin = Clock::now();
+    auto reading = std::async(std::launch::async, [&] { return chat.events(json::text(page, "cursor")); });
+    const auto result  = inspect.get();
+    const auto elapsed = Clock::now() - begin;
+    require(result.response && json::member(json::parse(*result.response).value(), "available") == Json(true),
+        "inspection failed during the paced form");
+    require(elapsed > std::chrono::seconds(6), "inspection did not hold the pipe beyond the reader idle bound");
+    std::cout << "inspection succeeded after holding the private slot for "
+        << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms during chat-events\n";
+    const auto after = reading.get();
+    const auto& events = json::member(after, "events");
+    require(events.is_array() && events.as_array().size() == 1, "the reader lost the paced update");
+    const auto& update = json::member(json::member(events.as_array().front(), "params"), "update");
+    require(json::text(json::member(update, "content"), "text") == grok::test::k_delivered,
+        "the update changed while inspection held the pipe");
 }
 
 void reader_process(const std::string& token, const std::string& consumer)
@@ -572,6 +643,37 @@ void native_contracts(const std::string& bridge, const std::string& peer)
     }
     std::cout << "pre-wait connect/read, reply retention, disconnect and rearm passed\n";
     {
+        Peers peers;
+        auto runtime = grok::start_wake_runtime(peers.token, {peer});
+        require(bool(runtime), "reader timeout runtime did not start");
+        const auto wait = [](int delay) {
+            if (delay) Sleep((DWORD)delay);
+            return false;
+        };
+        grok::Chat_reader_handle reader;
+        auto admitting = std::async(std::launch::async, [&] {
+            return grok::exchange_wake_request(peers.token, "first", wait, {}, &reader);
+        });
+        until(*runtime, [](const auto& value) { return value.request.has_value(); });
+        runtime->reply("opened", true);
+        require(admitting.get().response == "opened" && reader, "failed to admit the event reader");
+        (void)runtime->poll();
+
+        const auto line = addon::serialize_json(json::object({{"id", Json("length")},
+            {"method", Json("test/length")}, {"params", json::object({
+                {"text", Json(std::string(grok::test::k_form_bytes, 'x'))}})}})) + '\n';
+        require(runtime->write_chat(line), "the previous native line did not start");
+        until(*runtime, [](const auto& value) { return !value.control_lines.empty(); });
+        // Stop servicing the live bridge. Earlier movement cannot renew a fresh wait.
+        const auto begin = Clock::now();
+        const auto silent = grok::exchange_wake_request(peers.token, "events", wait, {}, nullptr, reader.get());
+        const auto elapsed = Clock::now() - begin;
+        require(silent.request_written && !silent.response &&
+            elapsed >= std::chrono::seconds(6) && elapsed < std::chrono::seconds(7),
+            "a silent bridge with earlier progress outlived its idle wait");
+    }
+    std::cout << "silent bridge timed out with the reader handle still open\n";
+    {
         // Far above every buffer on the way, in both directions of both links.
         std::string text(20 * 1024 * 1024, 't');
         text[65536] = '\n'; // Ordinary data even at the start of another piece.
@@ -668,7 +770,7 @@ void native_contracts(const std::string& bridge, const std::string& peer)
             auto owner = connect_client(peers.token);
             write(owner.get(), "owner");
             until(*runtime, [](const auto& value) { return value.request.has_value(); });
-            require(runtime->write_control(line), "native line did not start");
+            require(runtime->write_chat(line), "native line did not start");
             runtime->reply("receipt");
             char buffer[16]{};
             DWORD count = 0;
@@ -867,7 +969,7 @@ int main(int argc, char** argv)
             require(args[0] == "--session-bridge", "unknown test mode");
             native_contracts(args[1], peer);
             bool passed = true;
-            for (const auto check : {form_delivery, reader_loss, failed_admission}) {
+            for (const auto check : {form_delivery, reader_loss, failed_admission, inspection_during_drain}) {
                 try {
                     check(args[1], peer);
                 }

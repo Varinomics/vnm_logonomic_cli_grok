@@ -213,8 +213,10 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
             }
         }
         chat.tick();
+        const bool mutation = chat.has_mutation_write();
+        if (mutation && !runtime->request_connected()) chat.abandon();
         const auto write = chat.take_write();
-        if (!write.empty() && !runtime->write_control(write)) {
+        if (!write.empty() && !(mutation ? runtime->write_chat(write) : runtime->write_control(write))) {
             chat.close("native_control_write_failed");
             consume_results(protocol.transport_closed("native_control_write_failed"));
         }

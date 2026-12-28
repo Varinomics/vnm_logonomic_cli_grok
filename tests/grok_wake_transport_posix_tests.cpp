@@ -3,6 +3,7 @@
 
 #if defined(__linux__) || defined(__APPLE__)
 
+#include "grok_wake_termination.h"
 #include <logonomic_cli_addon/ids.h>
 #include <fcntl.h>
 #if defined(__linux__)
@@ -85,7 +86,7 @@ int native_fixture(const std::vector<std::string>& arguments)
     if (socket_path.empty()) return 2;
     const auto directory = fs::path(socket_path).parent_path();
     if (arguments.back() == "stdio") {
-        if (const auto* traffic = std::getenv("GROK_TEST_TRAFFIC")) {
+        if (const auto traffic = grok::test::fixture_variable("GROK_TEST_TRAFFIC"); !traffic.empty()) {
             return grok::test::delivery_peer(traffic, [&] {
                 std::ofstream(directory / "fixture-control.pid") << ::getpid();
             });
@@ -93,6 +94,15 @@ int native_fixture(const std::vector<std::string>& arguments)
         std::ofstream(directory / "fixture-control.pid") << ::getpid();
         std::string line;
         while (std::getline(std::cin, line)) {
+            if (line == "paced-read") {
+                std::array<char, 65536> piece;
+                for (std::size_t offset = 0; offset < grok::test::k_form_bytes; offset += piece.size()) {
+                    if (!std::cin.read(piece.data(), piece.size())) return 4;
+                    if (!offset) std::ofstream(directory / "fixture-draining") << "first\n";
+                    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                }
+                continue;
+            }
             if (line == "close-control") {
                 if (::close(STDIN_FILENO) != 0 || ::close(STDOUT_FILENO) != 0) return 4;
                 std::ofstream(directory / "fixture-control-closed") << "closed\n";
@@ -139,7 +149,8 @@ public:
     {
         m_runtime.reset();
         for (const auto* name : {
-            "fixture-leader.pid", "fixture-control.pid", "fixture-tui.pid", "fixture-control-closed"})
+            "fixture-leader.pid", "fixture-control.pid", "fixture-tui.pid", "fixture-control-closed",
+            "fixture-draining"})
         {
             (void)::unlink((m_directory + "/" + name).c_str());
         }
@@ -189,6 +200,7 @@ void transport_contract(const std::string& executable)
     });
     const auto request = await_request(fixture);
     require(request.request == "{\"id\":1}", "one complete JSON request");
+    require(fixture.m_runtime->request_connected(), "a live private caller appeared cancelled");
     fixture.m_runtime->reply("{\"accepted\":true}");
     const auto response = result.get();
     require(response.request_written && response.response == "{\"accepted\":true}", "private response delivered");
@@ -254,6 +266,53 @@ void uncertain_delivery_contract(const std::string& executable)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     require(disconnected, "server sees cancelled client departure");
+
+    // Both the complete request and EOF arrive before the first accept.
+    bool sent = false;
+    const auto cancelled = grok::exchange_wake_request(fixture.m_token, R"({"operation":"chat-submit"})",
+        [&](int) { return sent; }, [&](const auto& write) { return sent = write(); });
+    require(cancelled.request_written && !cancelled.response, "queued mutation did not leave before dispatch");
+    const auto queued = fixture.m_runtime->poll();
+    require(queued.request_disconnected || (queued.request && !fixture.m_runtime->request_connected()),
+        "a cancelled queued mutation could start a native line");
+}
+
+void termination_during_drain(const std::string& executable)
+{
+    Fixture fixture(executable);
+    // Only the child writes. The parent retains custody of the synthetic
+    // native processes and can signal the writer after actual consumption.
+    const pid_t writer = ::fork();
+    require(writer >= 0, "could not isolate the signal recipient");
+    if (writer == 0) {
+        std::signal(SIGTERM, SIG_DFL);
+        sigset_t signals;
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGTERM);
+        if (::sigprocmask(SIG_UNBLOCK, &signals, nullptr) != 0) ::_exit(1);
+        {
+            grok::Wake_termination termination;
+            if (!fixture.m_runtime->write_control("paced-read\n")) ::_exit(2);
+            (void)fixture.m_runtime->write_chat(std::string(grok::test::k_form_bytes, 'x'));
+        }
+        ::_exit(3);
+    }
+    const auto marker = fs::path(fixture.m_directory) / "fixture-draining";
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    while (!fs::exists(marker) && Clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool reading = fs::exists(marker);
+    const auto start = Clock::now();
+    const int signalled = ::kill(writer, reading ? SIGTERM : SIGKILL);
+    int status = 0;
+    pid_t reaped;
+    do {
+        reaped = ::waitpid(writer, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    require(reading && signalled == 0 && reaped == writer && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM,
+        "writer did not preserve the signal during native output");
+    require(Clock::now() - start < std::chrono::seconds(3), "termination waited for the entire paced write");
 }
 
 void unavailable_and_exit_contract(const std::string& executable)
@@ -459,6 +518,7 @@ int main(int argc, char** argv)
         require(grok::session_bridge_path() ==
             (fs::path(executable).parent_path().parent_path() / "helpers" / "grok_session_bridge").string(),
             "session bridge resolves in the package helpers directory beside adapter");
+        termination_during_drain(executable);
         transport_contract(executable);
         uncertain_delivery_contract(executable);
         unavailable_and_exit_contract(executable);

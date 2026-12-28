@@ -29,6 +29,10 @@ class Wake_runtime
 public:
     virtual ~Wake_runtime() = default;
     virtual bool write_control(std::string_view bytes) = 0;
+    // Check for a departed caller immediately before committing a mutation.
+    // Once handed to write_chat, the complete line belongs to the bridge.
+    virtual bool request_connected() const = 0;
+    virtual bool write_chat(std::string_view bytes) = 0;
     virtual Wake_poll poll() = 0;
     virtual void wait(std::optional<std::chrono::steady_clock::time_point> deadline) = 0;
     virtual void reply(std::string_view bytes, bool retain_reader = false) = 0;
@@ -59,6 +63,8 @@ inline std::string_view private_reply_data(std::string_view piece, bool at_start
 
 // Keep the first successful list/open connection until the reader exits.
 // Later requests, including view closure, have independent short lifetimes.
+// A serialized chat exchange may borrow the admitted endpoint for fresh
+// evidence of native movement, even before a request slot is available.
 struct Chat_reader_endpoint;
 using Chat_reader_handle = std::shared_ptr<Chat_reader_endpoint>;
 
@@ -70,7 +76,8 @@ Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
     const std::function<bool(int)>& wait_for_cancel,
     const Wake_dispatch& dispatch = {},
-    Chat_reader_handle* reader = nullptr);
+    Chat_reader_handle* reader = nullptr,
+    Chat_reader_endpoint* progress = nullptr);
 
 inline Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
     logonomic::cli_addon::Invocation_context& context)
