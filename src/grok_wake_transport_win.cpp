@@ -424,11 +424,13 @@ public:
             return result;
         }
 
+        bool progressed = false;
         if (const auto written = m_control_write.take()) {
             if (written->error != ERROR_SUCCESS || written->count != m_control_piece) {
                 close_control(result);
             }
             else {
+                progressed = true;
                 m_control_written += written->count;
                 if (m_control_written == m_control_queue.front().size()) {
                     m_control_queue.pop_front();
@@ -471,9 +473,20 @@ public:
         if (!m_closed && WaitForSingleObject(control.value, 0) != WAIT_TIMEOUT) {
             close_control(result);
         }
-        // A receipt transfers the remaining native write to the bridge. Do
-        // not let another caller's cancellation cut through that same line.
-        if (!m_connected && !m_connect.active() && !m_control_write.active()) {
+        // A receipt transfers the remaining native write to the bridge. A
+        // waiting caller can see progress but cannot dispatch or cancel that line.
+        if (m_request_state == Request_state::WAITING && !m_client_write.active()) {
+            if (!m_control_write.active()) {
+                result.request = std::exchange(m_request, {});
+                m_request_state = Request_state::DISPATCHED;
+            }
+            else
+            if (progressed) {
+                m_client_write.write(server.value, k_native_progress);
+                m_client_deadline = Clock::now() + k_client_wait;
+            }
+        }
+        if (!m_connected && !m_connect.active()) {
             m_connect.connect(server.value);
         }
         return result;
@@ -492,6 +505,8 @@ public:
     }
 
 private:
+    enum class Request_state { READING, WAITING, DISPATCHED };
+
     Handle listener(bool first_instance) const
     {
         return create_owned_pipe(m_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
@@ -520,7 +535,7 @@ private:
 
     void disconnect_client(Wake_poll& result)
     {
-        if (m_received && !m_reply_size && m_control_write.active()) {
+        if (m_request_state == Request_state::DISPATCHED && !m_reply_size && m_control_write.active()) {
             close_control(result);
         }
         m_client_read.cancel();
@@ -531,7 +546,8 @@ private:
         }
         m_retain_reader = false;
         m_reply_size.reset();
-        m_connected = m_received = false;
+        m_connected = false;
+        m_request_state = Request_state::READING;
         m_request.clear();
         result.request_disconnected = true;
     }
@@ -551,7 +567,8 @@ private:
         m_reader_read.read(m_reader.value, 1);
         m_retain_reader = false;
         m_reply_size.reset();
-        m_connected = m_received = false;
+        m_connected = false;
+        m_request_state = Request_state::READING;
     }
 
     void poll_client(Wake_poll& result)
@@ -575,7 +592,7 @@ private:
         }
         if (const auto received = m_client_read.take()) {
             const bool more = received->error == ERROR_MORE_DATA;
-            if ((received->error != ERROR_SUCCESS && !more) || m_received) {
+            if ((received->error != ERROR_SUCCESS && !more) || m_request_state != Request_state::READING) {
                 disconnect_client(result);
                 return;
             }
@@ -585,13 +602,12 @@ private:
                 m_client_read.read(server.value, k_piece_bytes);
             }
             else {
-                result.request = std::exchange(m_request, {});
-                m_received = true;
+                m_request_state = Request_state::WAITING;
                 m_client_read.read(server.value, 1);
             }
         }
         if (const auto written = m_client_write.take()) {
-            if (written->error != ERROR_SUCCESS || written->count != m_reply_size) {
+            if (written->error != ERROR_SUCCESS || written->count != m_reply_size.value_or(k_native_progress.size())) {
                 disconnect_client(result);
             }
             else
@@ -605,7 +621,7 @@ private:
     Handle m_reader;
     Pipe_operation m_connect, m_client_read, m_client_write, m_reader_read, m_control_read, m_control_write;
     bool m_connected = false;
-    bool m_received = false;
+    Request_state m_request_state = Request_state::READING;
     bool m_retain_reader = false;
     bool m_closed = false;
     bool m_wait_failed = false;
@@ -706,8 +722,8 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
             continue;
         }
         if (read->error != ERROR_SUCCESS && read->error != ERROR_MORE_DATA) return result;
-        response.append(operation.received(*read));
-        if (read->error == ERROR_SUCCESS) {
+        response.append(private_reply_data(operation.received(*read), response.empty()));
+        if (read->error == ERROR_SUCCESS && !response.empty()) {
             result.response = std::move(response);
             if (reader) {
                 *reader = std::make_shared<Chat_reader_endpoint>();

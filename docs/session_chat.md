@@ -165,8 +165,12 @@ as successful completion.
 
 On Windows the bridge continues writing a dispatched reverse response after
 the adapter receives its uncertain receipt and closes that request pipe. The
-next request waits for the native line to finish. A failed or stalled native
-write still ends control of that connection.
+next private caller may connect while it drains, but dispatch waits until
+the native line finishes. On POSIX the native write runs before the receipt.
+The adapter and bridge ship together. Their private transport may send empty
+records ahead of a reply as native writes make progress. The adapter discards
+these records immediately and renews the private read deadline. A failed or
+stalled native write still ends control of that connection.
 
 Question free-text/annotation controls and plan interview/chat controls stay in
 the original TUI; chat exposes the native listed-choice and plan-decision paths.
@@ -192,8 +196,9 @@ allows up to 64 MiB for the JSON frame including the escaped ACP payload.
 Sending a larger frame loses the connection. The bridge refuses an oversized
 prompt or answer with `payload_too_large` before writing it. A refused answer
 leaves the question open. Wake and chat consume the same parsed native lines,
-including large media and tool events. The adapter reads selected attachments
-as regular files through the shared file reader.
+including large media and tool events. On POSIX a ready native socket wakes
+the bridge immediately between read batches. The adapter reads selected
+attachments as regular files through the shared file reader.
 
 The bridge pages events in groups of up to 64 frames or 8 MiB. A longer frame
 travels alone. The adapter retains the events across views and publishes only
@@ -211,8 +216,12 @@ native events. Respond to native questions through the typed controls. If chat
 reports source loss, start a new supported launch. An ordinary view close can
 reselect a currently live conversation under a fresh stream.
 
-The focused package tests separate these layers:
+The focused package tests cover the following paths.
 
+- `grok_wake_traffic_tests` checks a large native update before a wake write
+  and before the queue acknowledgement, then inspects the session again.
+- `grok_delivery_tests` runs the packaged adapter and bridge against a local
+  peer with two views, a paced native form read and a stalled read.
 - `grok_chat_tests`: native-protocol/projection fixtures for resident selection,
   event replay/idle behavior, admission/deduplication, request withdrawal,
   uncertainty, intact long Markdown, completion, structured resources and

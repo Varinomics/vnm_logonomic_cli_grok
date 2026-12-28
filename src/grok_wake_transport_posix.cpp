@@ -202,7 +202,7 @@ std::optional<int> collect_exit(pid_t& child)
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-bool write_bounded(int descriptor, std::string_view bytes)
+bool write_bounded(int descriptor, std::string_view bytes, int waiting_client = -1)
 {
     std::size_t offset = 0;
     auto deadline = Clock::now() + k_write_wait;
@@ -211,6 +211,10 @@ bool write_bounded(int descriptor, std::string_view bytes)
         if (count > 0) {
             offset += static_cast<std::size_t>(count);
             deadline = Clock::now() + k_write_wait;
+            if (waiting_client >= 0 && offset < bytes.size()) {
+                // A departed caller cannot cancel an already started line.
+                (void)send_socket(waiting_client, k_native_progress.data(), k_native_progress.size());
+            }
         }
         else
         if (count < 0 && errno == EINTR) {
@@ -329,14 +333,18 @@ public:
     bool write_control(std::string_view bytes) override
     {
         if (m_start_failed || m_control_channel.get() < 0) return false;
-        const bool written = write_bounded(m_control_channel.get(), bytes);
+        const bool written = write_bounded(m_control_channel.get(), bytes,
+            m_request_delivered ? m_client.get() : -1);
         if (!written) m_control_channel.reset();
         return written;
     }
 
     void wait(std::optional<Clock::time_point>) override
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // Keep checking children and private requests at the usual cadence.
+        // A ready native socket needs no delay between batches of one line.
+        pollfd native{m_control_channel.get(), POLLIN, 0};
+        (void)::poll(&native, 1, 10);
     }
 
     Wake_poll poll() override
@@ -580,7 +588,7 @@ Wake_channel_result exchange_wake_request(
             const ssize_t count = ::recv(channel.get(), buffer.data(), buffer.size(), 0);
             if (count > 0) {
                 const auto known = response.size();
-                response.append(buffer.data(), static_cast<std::size_t>(count));
+                response.append(private_reply_data({buffer.data(), static_cast<std::size_t>(count)}, known == 0));
                 deadline = Clock::now() + k_client_wait;
                 const auto newline = response.find('\n', known);
                 if (newline != std::string::npos) {

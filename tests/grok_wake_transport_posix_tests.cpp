@@ -1,4 +1,5 @@
 #include "grok_wake_transport.h"
+#include "grok_delivery_tests.h"
 
 #if defined(__linux__) || defined(__APPLE__)
 
@@ -84,6 +85,11 @@ int native_fixture(const std::vector<std::string>& arguments)
     if (socket_path.empty()) return 2;
     const auto directory = fs::path(socket_path).parent_path();
     if (arguments.back() == "stdio") {
+        if (const auto* traffic = std::getenv("GROK_TEST_TRAFFIC")) {
+            return grok::test::delivery_peer(traffic, [&] {
+                std::ofstream(directory / "fixture-control.pid") << ::getpid();
+            });
+        }
         std::ofstream(directory / "fixture-control.pid") << ::getpid();
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -422,9 +428,25 @@ void bridge_signal_contract(const std::string& executable, const std::string& br
 
 } // namespace
 
+void grok::test::with_bridge(const std::string& bridge, const std::string& peer, const Exercise& exercise)
+{
+#if defined(__linux__)
+    require(::prctl(PR_SET_CHILD_SUBREAPER, 1) == 0, "could not reap fixture children");
+#endif
+    Bridge_process process(bridge, peer, false);
+    (void)process.await_native(false);
+    exercise(process.m_token);
+}
+
 int main(int argc, char** argv)
 {
     std::vector<std::string> arguments(argv, argv + argc);
+    if (argc == 3 && arguments[1] == "--wake-traffic") {
+        return grok::test::wake_traffic(arguments[2], fs::canonical(argv[0]).string());
+    }
+    if (argc == 3 && arguments[1] == "--chat-traffic") {
+        return grok::test::chat_traffic(arguments[2], fs::canonical(argv[0]).string());
+    }
     const bool bridge_contract = argc == 3 && arguments[1] == "--session-bridge";
     if (argc > 1 && !bridge_contract) return native_fixture(arguments);
     try {

@@ -44,6 +44,19 @@ struct Wake_channel_result
     bool request_written = false;
 };
 
+// While a native line drains, the paired bridge may send an empty record
+// before the private reply. It signals completed I/O only. Discard it as it
+// arrives, including when several records and the JSON share a socket read.
+inline constexpr std::string_view k_native_progress = "\n";
+
+inline std::string_view private_reply_data(std::string_view piece, bool at_start)
+{
+    while (at_start && piece.starts_with(k_native_progress)) {
+        piece.remove_prefix(k_native_progress.size());
+    }
+    return piece;
+}
+
 // Keep the first successful list/open connection until the reader exits.
 // Later requests, including view closure, have independent short lifetimes.
 struct Chat_reader_endpoint;

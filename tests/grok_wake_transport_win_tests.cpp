@@ -1,5 +1,6 @@
 #include "grok_wake_transport.h"
 #include "grok_chat_projection.h"
+#include "grok_delivery_tests.h"
 #include "grok_json.h"
 
 #include <logonomic_cli_addon/ids.h>
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <future>
@@ -97,21 +99,6 @@ void emit_chunk(std::string text)
     emit(frame);
 }
 
-void emit_form()
-{
-    emit(json::parse(R"({
-        "jsonrpc":"2.0","method":"_x.ai/session_notification",
-        "params":{"method":"x.ai/session_notification","params":{
-            "sessionId":"native-session","update":{"sessionUpdate":"pending_interaction",
-            "tool_call_id":"call-form","kind":"mcp_elicitation"}}}})").value());
-    emit(json::parse(R"({
-        "jsonrpc":"2.0","id":34,"method":"_x.ai/mcp/elicit",
-        "params":{"method":"x.ai/mcp/elicit","params":{
-            "message":"Provide the report.","sessionId":"native-session","toolCallId":"call-form",
-            "serverName":"review","mode":"form","requestedSchema":{
-                "type":"object","properties":{"text":{"type":"string"}}}}}})").value());
-}
-
 int native_peer(const std::vector<std::string>& args)
 {
     const auto socket = std::find(args.begin(), args.end(), "--leader-socket");
@@ -147,6 +134,9 @@ int native_peer(const std::vector<std::string>& args)
     auto response_allowed = event(token, "response-allowed", true);
     auto prompt_seen = event(token, "prompt-seen");
     auto control_initialized = event(token, "control-initialized");
+    if (const auto* traffic = std::getenv("GROK_TEST_TRAFFIC")) {
+        return grok::test::delivery_peer(traffic, [&] { SetEvent(control_initialized.get()); });
+    }
     for (std::string line; std::getline(std::cin, line);) {
         const auto query = grok::parse_message(line);
         require(query.has_value(), "native fixture input was not JSON");
@@ -196,7 +186,7 @@ int native_peer(const std::vector<std::string>& args)
         }
         else if (method == "_x.ai/session/info") {
             if (WaitForSingleObject(form_requested.get(), 0) == WAIT_OBJECT_0) {
-                emit_form();
+                grok::test::emit_form();
             }
             else {
                 emit_chunk("During subscription");
@@ -495,11 +485,11 @@ void failed_admission(const std::string& bridge, const std::string& peer)
         "a lost list connection left provisional events live");
 }
 
-Handle connect_client(const std::string& token)
+Handle connect_client(const std::string& token, bool overlapped = false)
 {
     const auto name = L"\\\\.\\pipe\\Logonomic.Grok." + wide(token);
     Handle client(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE,
-        0, nullptr, OPEN_EXISTING, 0, nullptr));
+        0, nullptr, OPEN_EXISTING, overlapped ? FILE_FLAG_OVERLAPPED : 0, nullptr));
     require(bool(client), "private client connect failed");
     DWORD mode = PIPE_READMODE_MESSAGE;
     require(SetNamedPipeHandleState(client.get(), &mode, nullptr, nullptr), "private client message mode failed");
@@ -583,7 +573,8 @@ void native_contracts(const std::string& bridge, const std::string& peer)
     std::cout << "pre-wait connect/read, reply retention, disconnect and rearm passed\n";
     {
         // Far above every buffer on the way, in both directions of both links.
-        const std::string text(20 * 1024 * 1024, 't');
+        std::string text(20 * 1024 * 1024, 't');
+        text[65536] = '\n'; // Ordinary data even at the start of another piece.
         Peers peers;
         auto runtime = grok::start_wake_runtime(peers.token, {peer});
         require(bool(runtime), "long message runtime did not start");
@@ -664,6 +655,61 @@ void native_contracts(const std::string& bridge, const std::string& peer)
         require(!runtime->write_control("replay"), "cancelled native write reopened for replay");
     }
     std::cout << "pending native write deadline and disconnect cancellation passed\n";
+    {
+        Peers peers;
+        auto runtime = grok::start_wake_runtime(peers.token, {peer});
+        require(bool(runtime), "drain runtime did not start");
+        require(runtime->write_control("{\"method\":\"test/pause\"}\n"), "pause request write failed");
+        require(WaitForSingleObject(peers.read_paused.get(), 3000) == WAIT_OBJECT_0, "native reader did not pause");
+        const auto text = form_text();
+        const auto line = addon::serialize_json(json::object({{"id", Json("length")},
+            {"method", Json("test/length")}, {"params", json::object({{"text", Json(text)}})}})) + '\n';
+        {
+            auto owner = connect_client(peers.token);
+            write(owner.get(), "owner");
+            until(*runtime, [](const auto& value) { return value.request.has_value(); });
+            require(runtime->write_control(line), "native line did not start");
+            runtime->reply("receipt");
+            char buffer[16]{};
+            DWORD count = 0;
+            require(ReadFile(owner.get(), buffer, sizeof(buffer), &count, nullptr) &&
+                std::string_view(buffer, count) == "receipt", "owner did not receive its receipt");
+        }
+        const auto disconnected = [](const auto& value) {
+            require(!value.request && !value.control_closed, "a later connection interrupted the committed line");
+            return value.request_disconnected;
+        };
+        until(*runtime, disconnected);
+        {
+            // Cancel a private request after the first piece, before dispatch.
+            auto partial = connect_client(peers.token, true);
+            OVERLAPPED operation{};
+            DWORD count = 0;
+            const auto sent = WriteFile(partial.get(), text.data(), (DWORD)text.size(), &count, &operation);
+            require(sent || GetLastError() == ERROR_IO_PENDING, "could not start the partial request");
+            const auto first = runtime->poll();
+            CancelIoEx(partial.get(), &operation);
+            GetOverlappedResult(partial.get(), &operation, &count, TRUE);
+            require(!first.request && !first.control_closed, "partial request escaped admission");
+        }
+        until(*runtime, disconnected);
+        {
+            auto queued = connect_client(peers.token);
+            write(queued.get(), "waiting");
+            const auto held = runtime->poll();
+            require(!held.request && !held.control_closed, "a waiting request overtook the committed line");
+        }
+        until(*runtime, disconnected);
+        SetEvent(peers.read_allowed.get());
+        const auto drained = until(*runtime, [](const auto& value) {
+            require(!value.request && !value.control_closed, "a cancelled request was dispatched");
+            return !value.control_lines.empty();
+        });
+        const auto result = json::parse(drained.control_lines.front());
+        require(result && json::member(*result, "result") == Json((std::int64_t)text.size()),
+            "cancelling another caller truncated the committed line");
+    }
+    std::cout << "partial and waiting callers cancelled without truncating the committed line\n";
     for (int source = 0; source != 3; ++source) {
         Peers peers;
         auto runtime = grok::start_wake_runtime(peers.token, {peer});
@@ -786,6 +832,14 @@ void measure(const std::string& bridge, const std::string& peer)
 }
 } // namespace
 
+void grok::test::with_bridge(const std::string& bridge, const std::string& peer, const Exercise& exercise)
+{
+    Session session(bridge, peer);
+    require(WaitForSingleObject(session.control_initialized.get(), 12000) == WAIT_OBJECT_0,
+        "delivery peer did not initialize");
+    exercise(session.token);
+}
+
 int main(int argc, char** argv)
 {
     try {
@@ -796,8 +850,10 @@ int main(int argc, char** argv)
         if (args.size() == 3 && args[0] == "--reader") {
             reader_process(args[1], args[2]);
         }
-        require(args.size() == 2, "usage: --measure|--idle|--session-bridge <bridge>");
+        require(args.size() == 2, "expected a fixture and its bridge or package");
         const auto peer = addon::path_to_utf8(std::filesystem::absolute(addon::path_from_utf8(argv[0])));
+        if (args[0] == "--wake-traffic") return grok::test::wake_traffic(args[1], peer);
+        if (args[0] == "--chat-traffic") return grok::test::chat_traffic(args[1], peer);
         if (args[0] == "--measure") {
             measure(args[1], peer);
         }
