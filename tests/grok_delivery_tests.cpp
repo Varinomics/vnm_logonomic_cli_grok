@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -102,7 +103,7 @@ public:
     ~Trial()
     {
         std::error_code error;
-        for (const auto* marker : {"first", "read", "drained", "settled"}) {
+        for (const auto* marker : {"first", "read", "settled"}) {
             fs::remove(m_path / marker, error);
         }
         fs::remove(m_path, error);
@@ -132,8 +133,14 @@ void read_delivery(std::string_view traffic)
     std::array<char, 65536> buffer{};
     Clock::time_point first;
     Clock::time_point previous;
+    std::optional<Clock::time_point> settled;
     auto longest = 0ms;
     while (line.size() < k_form_bytes) {
+        // Measure only native reads after the host has the cancellation
+        // receipt. Waiting for the views must not count towards this span.
+        if (traffic.ends_with("-cancel") && !settled && !path.empty() && fs::exists(path / "settled")) {
+            settled = Clock::now();
+        }
         std::cin.read(buffer.data(), buffer.size());
         const auto now = Clock::now();
         if (line.empty()) {
@@ -156,8 +163,10 @@ void read_delivery(std::string_view traffic)
     std::getline(std::cin, tail);
     if (!path.empty()) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - first);
-        std::ofstream(path / "read") << line.size() << ' ' << elapsed.count() << ' ' << longest.count();
-        fs::create_directory(path / "drained");
+        const auto remaining = settled ?
+            std::chrono::duration_cast<std::chrono::milliseconds>(previous - *settled) : 0ms;
+        std::ofstream(path / "read") << line.size() << ' ' << elapsed.count() << ' ' << longest.count()
+            << ' ' << remaining.count();
     }
     check(std::cin.good(), "short or unterminated native line");
     const auto frame = parse_message(line + tail);
@@ -285,7 +294,7 @@ Json mutation(const View& view, bool submit)
         j::object({{"text", Json(std::string(k_form_bytes, 'a'))}})});
 }
 
-std::pair<addon::Host_outcome, Clock::time_point> deliver(
+addon::Host_outcome deliver(
     addon::Host_simulator& host,
     const char*            operation,
     const Json&            payload,
@@ -308,10 +317,10 @@ std::pair<addon::Host_outcome, Clock::time_point> deliver(
     }
     const auto receipt = host.wait_outcome(id, cancel ? addon::limits::k_cancel_grace_ms : 20000);
     const auto settled = Clock::now();
-    if (traffic == "submit-late") {
+    check(receipt.has_value(), "no terminal outcome for chat mutation");
+    if (cancel || traffic == "submit-late") {
         fs::create_directory(path / "settled");
     }
-    check(receipt.has_value(), "no terminal outcome for chat mutation");
     std::cout << operation << ' ' << addon::host_status_name(receipt->status)
         << ' ' << addon::serialize_json(receipt->payload)
         << " in " << std::chrono::duration_cast<std::chrono::milliseconds>(settled - before).count()
@@ -330,20 +339,21 @@ std::pair<addon::Host_outcome, Clock::time_point> deliver(
         check(settled - first >= 3s && settled - first < 6s, "progress changed the native admission deadline");
     }
 #endif
-    return {*receipt, settled};
+    return *receipt;
 }
 
-bool drained(std::string_view traffic, Clock::time_point settled)
+bool drained(std::string_view traffic)
 {
     const auto path = checkpoints();
-    if (!wait_for(path / "drained", 12s)) {
+    if (!fs::exists(path / "read")) {
         std::cout << "no completed native read after the first piece" << std::endl;
         return false;
     }
-    std::size_t bytes  = 0;
-    long long duration = 0;
-    long long gap      = 0;
-    check(bool(std::ifstream(path / "read") >> bytes >> duration >> gap), "missing native read sample");
+    std::size_t bytes   = 0;
+    long long duration  = 0;
+    long long gap       = 0;
+    long long remaining = 0;
+    check(bool(std::ifstream(path / "read") >> bytes >> duration >> gap >> remaining), "missing native read sample");
     std::cout << "native payload pieces " << bytes << " bytes in " << duration
         << " ms, longest read gap " << gap << " ms" << std::endl;
     if (bytes != k_form_bytes) {
@@ -354,7 +364,8 @@ bool drained(std::string_view traffic, Clock::time_point settled)
         check(duration > 6000, "native read did not span the private idle budget");
     }
     if (traffic.ends_with("-cancel")) {
-        check(Clock::now() - settled > 6s, "cancellation left less than a full idle window to drain");
+        std::cout << "native reads continued for " << remaining << " ms after the cancellation receipt" << std::endl;
+        check(remaining > 6000, "cancellation left less than a full idle window to drain");
     }
     return true;
 }
@@ -385,10 +396,12 @@ void chat(const std::string& package, const addon::Session_wake_target& launch, 
     }
     const auto operation = submit ? "submit" : "respond";
     const auto payload   = mutation(views[0], submit);
-    const auto [receipt, settled] = deliver(host, operation, payload, traffic);
-    const auto complete = traffic != "stalled" && drained(traffic, settled);
+    const auto receipt   = deliver(host, operation, payload, traffic);
+    // The peer publishes the update only after recording the sample and
+    // validating the whole line. Observe it directly on both open streams.
     const auto first    = views[0].read(host);
     const auto second   = views[1].read(host);
+    const auto complete = traffic != "stalled" && drained(traffic);
     if (complete) {
         const auto repeated = invoke(host, operation, payload);
         check(repeated.status == receipt.status && repeated.payload == receipt.payload,
