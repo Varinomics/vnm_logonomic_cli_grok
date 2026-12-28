@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <charconv>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 namespace grok {
@@ -102,8 +103,19 @@ bool Chat_native::pending() const { return m_pending.has_value(); }
 
 void Chat_native::finish(Json result)
 {
+    const bool first_reader = m_pending && m_pending->first_reader;
+    const bool admitted     = first_reader && j::member(result, "available") == Json(true);
+    if (first_reader && !admitted) {
+        // Events can precede the subscription reply. Only an admitted reader
+        // will drain them, including while its views are closed.
+        m_consumer.clear();
+        m_events.clear();
+        m_sequence = 0;
+        m_catalog = Json::array();
+        m_catalog_id.clear();
+    }
     result.set("native_instance", Json(m_instance));
-    m_reply = std::move(result);
+    m_reply = Reply{std::move(result), admitted};
     m_pending.reset();
 }
 
@@ -129,13 +141,14 @@ void Chat_native::request(const Json& request)
     if (m_pending) { close("native_chat_concurrent_request"); return; }
     const auto operation = j::text(request, "operation");
     const auto consumer = j::text(request, "consumer");
+    const bool first_reader = m_consumer.empty();
     if (j::text(request, "token") != m_token || !nonce(consumer) ||
-        (!m_consumer.empty() && m_consumer != consumer))
+        (first_reader && operation != "chat-list" && operation != "chat-open") ||
+        (!first_reader && m_consumer != consumer))
     {
         finish(unavailable("native_chat_launch_binding_unavailable"));
         return;
     }
-    if (m_consumer.empty()) m_consumer = consumer;
     if (!m_reason.empty() || m_instance.empty()) {
         finish(unavailable(m_reason.empty() ? "native_chat_not_initialized" : m_reason));
         return;
@@ -146,7 +159,10 @@ void Chat_native::request(const Json& request)
         return;
     }
     m_pending = Pending{operation, j::member(request, "payload"), {}, {}, {}, {}, true, false,
-        Clock::now() + std::chrono::seconds(4)};
+        Clock::now() + std::chrono::seconds(4), first_reader};
+    if (first_reader) {
+        m_consumer = consumer;
+    }
     const auto& payload = m_pending->payload;
     if (!payload.is_object()) { fail("native_chat_request_invalid"); return; }
     if (operation == "chat-events") {
@@ -275,7 +291,7 @@ std::string Chat_native::take_write()
     return bytes;
 }
 
-std::optional<Json> Chat_native::take_reply() { return std::exchange(m_reply, {}); }
+std::optional<Chat_native::Reply> Chat_native::take_reply() { return std::exchange(m_reply, {}); }
 
 void Chat_native::mutation(Json result)
 {
@@ -298,12 +314,20 @@ void Chat_native::abandon()
 
 void Chat_native::close(std::string reason)
 {
-    if (m_reason.empty()) m_reason = std::move(reason);
-    for (auto& [id, stream] : m_streams) stream.live = false;
+    if (!m_reason.empty()) {
+        return;
+    }
+    m_reason = std::move(reason);
+    if (m_pending) {
+        fail(m_reason);
+    }
+    m_events.clear();
+    m_streams.clear();
     m_requests.clear();
     m_interactions.clear();
+    m_claims.clear();
+    m_catalog = Json::array();
     m_write.clear();
-    if (m_pending) fail(m_reason);
 }
 
 void Chat_native::tick()
@@ -313,11 +337,11 @@ void Chat_native::tick()
     else if (Clock::now() >= m_pending->deadline) fail("native_chat_timeout");
 }
 
-void Chat_native::publish(Json event)
+void Chat_native::publish(const Json& event)
 {
     if (m_consumer.empty() || !m_reason.empty()) return;
     const auto bytes = addon::serialize_json(event).size();
-    m_events.push_back({++m_sequence, std::move(event), bytes});
+    m_events.push_back({++m_sequence, event, bytes});
 }
 
 void Chat_native::events()
@@ -487,15 +511,17 @@ void Chat_native::receive_response(const Json& response)
     }
 }
 
-void Chat_native::receive(std::string_view line)
+void Chat_native::receive(const Json& frame)
 {
-    const auto value = parse_message(line);
-    if (!value || j::text(*value, "jsonrpc") != "2.0") { close("native_chat_record_invalid"); return; }
-    const auto id = j::text(*value, "id");
+    if (j::text(frame, "jsonrpc") != "2.0") {
+        close("native_chat_record_invalid");
+        return;
+    }
+    const auto id = j::text(frame, "id");
     if (id == "logonomic-wake-initialize") {
-        const auto& result = j::member(*value, "result");
+        const auto& result = j::member(frame, "result");
         const auto instance = j::text(j::member(result, "_meta"), "agentInstanceId");
-        if (value->find("error") || j::member(result, "protocolVersion") != Json(1) || instance.empty() ||
+        if (frame.find("error") || j::member(result, "protocolVersion") != Json(1) || instance.empty() ||
             !m_instance.empty()) close("native_chat_instance_unavailable");
         else {
             m_instance = instance;
@@ -505,8 +531,13 @@ void Chat_native::receive(std::string_view line)
         }
     }
     if (!m_reason.empty() || m_instance.empty()) return;
-    if (value->find("method")) receive_event(*value);
-    else if (m_pending && id == m_pending->native_id) receive_response(*value);
+    if (frame.find("method")) {
+        receive_event(frame);
+    }
+    else
+    if (m_pending && id == m_pending->native_id) {
+        receive_response(frame);
+    }
 }
 
 } // namespace grok

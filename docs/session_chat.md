@@ -78,6 +78,12 @@ replay events retained by the adapter. A closed subscription ID cannot reopen,
 and an ID reused with another target or conversation is rejected. Operation
 receipts admitted under a closed subscription retain their original meaning.
 
+The adapter keeps the first successful list or open connection until its
+event reader exits. This also covers the interval before the first event read.
+An unsuccessful first request leaves no event queue for that caller. When the
+reader disconnects, the bridge releases queued events and retires chat for
+that launch. The original terminal and native wake continue independently.
+
 ## Native events and history coverage
 
 The ACP connection supplies `session/update`, `_x.ai/session/update`, native
@@ -157,6 +163,11 @@ retains its original stream/operation identity. Source loss after dispatch is
 uncertain, and neither a queued write nor a disappearing request is relabelled
 as successful completion.
 
+On Windows the bridge continues writing a dispatched reverse response after
+the adapter receives its uncertain receipt and closes that request pipe. The
+next request waits for the native line to finish. A failed or stalled native
+write still ends control of that connection.
+
 Question free-text/annotation controls and plan interview/chat controls stay in
 the original TUI; chat exposes the native listed-choice and plan-decision paths.
 Audio composer input is unavailable. MCP Apps/widgets and `app_action` are
@@ -168,10 +179,10 @@ from the shared renderer.
 
 The existing private Unix socket / Windows named-pipe endpoint retains its
 launch token, same-user checks, private permissions and original process
-custody. No new TCP listener or Node sidecar is installed. One adapter connection
-serializes private requests per launch and drains events; host observes are
-multiplexed by SDK channels. The short held event read yields to native lifecycle
-hook delivery and mutations.
+custody. No new TCP listener or Node sidecar is installed. Alongside the retained
+reader connection, the bridge serves one private request at a time per launch.
+SDK channels multiplex host observes. The short held event read yields to native
+lifecycle hook delivery and mutations.
 
 The private endpoint reads each message in pieces. Grok's
 [stdio client](https://github.com/xai-org/grok-build/blob/2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8/crates/codegen/xai-grok-pager-bin/src/main.rs#L1192-L1208)
@@ -180,8 +191,9 @@ strips the line terminator. The
 allows up to 64 MiB for the JSON frame including the escaped ACP payload.
 Sending a larger frame loses the connection. The bridge refuses an oversized
 prompt or answer with `payload_too_large` before writing it. A refused answer
-leaves the question open. The adapter reads selected attachments as regular
-files through the shared file reader.
+leaves the question open. Wake and chat consume the same parsed native lines,
+including large media and tool events. The adapter reads selected attachments
+as regular files through the shared file reader.
 
 The bridge pages events in groups of up to 64 frames or 8 MiB. A longer frame
 travels alone. The adapter retains the events across views and publishes only

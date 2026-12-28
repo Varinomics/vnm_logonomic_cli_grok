@@ -77,7 +77,7 @@ public:
         return true;
     }
 
-    void reply(std::string_view bytes) override
+    void reply(std::string_view bytes, bool) override
     {
         const auto value = json::parse(bytes);
         require(value && (json::member(*value, "observed") == Json(true) ||

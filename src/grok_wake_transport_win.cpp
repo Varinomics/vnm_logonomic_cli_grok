@@ -278,7 +278,7 @@ bool wait_for_leader(HANDLE leader, const std::set<std::wstring>& preceding)
     return false;
 }
 
-Handle create_owned_pipe(const std::wstring& name, DWORD access, DWORD mode)
+Handle create_owned_pipe(const std::wstring& name, DWORD access, DWORD mode, bool first_instance = true)
 {
     if (name.empty()) return {};
     HANDLE raw_token = nullptr;
@@ -295,9 +295,13 @@ Handle create_owned_pipe(const std::wstring& name, DWORD access, DWORD mode)
     PSECURITY_DESCRIPTOR security = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(descriptor.c_str(), SDDL_REVISION_1, &security, nullptr)) return {};
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), security, FALSE};
-    Handle pipe(CreateNamedPipeW(name.c_str(), access | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+    // One instance can stay with the chat reader. Each native byte stream
+    // and the remaining private request slot still have exactly one user.
+    const DWORD instances = (mode & PIPE_TYPE_MESSAGE) ? 2 : 1;
+    const DWORD first     = first_instance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0;
+    Handle pipe(CreateNamedPipeW(name.c_str(), access | FILE_FLAG_OVERLAPPED | first,
         mode | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-        1, 65536, 65536, 0, &attributes));
+        instances, 65536, 65536, 0, &attributes));
     LocalFree(security);
     return pipe;
 }
@@ -322,12 +326,19 @@ bool create_control_pipe(const std::wstring& name, bool parent_reads, Handle& pa
 class Windows_wake_runtime final : public Wake_runtime
 {
 public:
+    explicit Windows_wake_runtime(std::wstring name)
+    :
+        m_name(std::move(name))
+    {
+        server = listener(true);
+    }
+
     Handle job, leader, tui, control, input, output, server;
 
     bool initialize_io()
     {
         if (!m_connect.valid() || !m_client_read.valid() || !m_client_write.valid() ||
-            !m_control_read.valid() || !m_control_write.valid())
+            !m_control_read.valid() || !m_control_write.valid() || !m_reader_read.valid())
         {
             return false;
         }
@@ -341,6 +352,7 @@ public:
         m_connect.cancel();
         m_client_read.cancel();
         m_client_write.cancel();
+        m_reader_read.cancel();
         m_control_read.cancel();
         m_control_write.cancel();
         if (job) TerminateJobObject(job.value, 0);
@@ -378,7 +390,9 @@ public:
         if (!m_closed) {
             handles.push_back(control.value);
         }
-        for (const auto* operation : {&m_connect, &m_client_read, &m_client_write, &m_control_read, &m_control_write}) {
+        for (const auto* operation : {
+            &m_connect, &m_client_read, &m_client_write, &m_reader_read, &m_control_read, &m_control_write})
+        {
             if (operation->active()) {
                 handles.push_back(operation->event());
             }
@@ -425,10 +439,11 @@ public:
                 }
             }
         }
-        poll_client(result);
-        if (result.request_disconnected && m_control_write.active()) {
-            close_control(result);
+        if (m_reader_read.take()) {
+            m_reader.reset();
+            result.reader_disconnected = true;
         }
+        poll_client(result);
         if (m_control_write.active() && Clock::now() >= m_write_deadline) {
             close_control(result);
         }
@@ -456,21 +471,33 @@ public:
         if (!m_closed && WaitForSingleObject(control.value, 0) != WAIT_TIMEOUT) {
             close_control(result);
         }
+        // A receipt transfers the remaining native write to the bridge. Do
+        // not let another caller's cancellation cut through that same line.
+        if (!m_connected && !m_connect.active() && !m_control_write.active()) {
+            m_connect.connect(server.value);
+        }
         return result;
     }
 
-    void reply(std::string_view bytes) override
+    void reply(std::string_view bytes, bool retain_reader) override
     {
         if (!m_connected || m_client_write.active()) {
             return;
         }
-        m_reply_size = bytes.size();
+        m_retain_reader = retain_reader;
+        m_reply_size    = bytes.size();
         m_client_write.write(server.value, bytes);
         // A completed write can still leave unread pipe bytes. The outstanding
         // read observes client closure; only that or expiry reclaims the pipe.
     }
 
 private:
+    Handle listener(bool first_instance) const
+    {
+        return create_owned_pipe(m_name, PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE,
+            first_instance);
+    }
+
     void start_control_write()
     {
         const auto piece = std::string_view(m_control_queue.front()).substr(m_control_written, k_piece_bytes);
@@ -493,13 +520,38 @@ private:
 
     void disconnect_client(Wake_poll& result)
     {
+        if (m_received && !m_reply_size && m_control_write.active()) {
+            close_control(result);
+        }
         m_client_read.cancel();
         m_client_write.cancel();
         DisconnectNamedPipe(server.value);
+        if (m_retain_reader) {
+            result.reader_disconnected = true;
+        }
+        m_retain_reader = false;
+        m_reply_size.reset();
         m_connected = m_received = false;
         m_request.clear();
         result.request_disconnected = true;
-        m_connect.connect(server.value);
+    }
+
+    void watch_reader(Wake_poll& result)
+    {
+        auto next = listener(false);
+        if (!next) {
+            disconnect_client(result);
+            return;
+        }
+        // The outstanding one-byte read now belongs to a lifetime watch.
+        // Reissue it in stable storage before reusing the normal client slot.
+        m_client_read.cancel();
+        m_reader = std::move(server);
+        server   = std::move(next);
+        m_reader_read.read(m_reader.value, 1);
+        m_retain_reader = false;
+        m_reply_size.reset();
+        m_connected = m_received = false;
     }
 
     void poll_client(Wake_poll& result)
@@ -542,15 +594,22 @@ private:
             if (written->error != ERROR_SUCCESS || written->count != m_reply_size) {
                 disconnect_client(result);
             }
+            else
+            if (m_retain_reader) {
+                watch_reader(result);
+            }
         }
     }
 
-    Pipe_operation m_connect, m_client_read, m_client_write, m_control_read, m_control_write;
+    std::wstring m_name;
+    Handle m_reader;
+    Pipe_operation m_connect, m_client_read, m_client_write, m_reader_read, m_control_read, m_control_write;
     bool m_connected = false;
     bool m_received = false;
+    bool m_retain_reader = false;
     bool m_closed = false;
     bool m_wait_failed = false;
-    std::size_t m_reply_size = 0;
+    std::optional<std::size_t> m_reply_size;
     std::size_t m_control_written = 0;
     std::size_t m_control_piece = 0;
     std::string m_request;
@@ -561,11 +620,15 @@ private:
 };
 } // namespace
 
+struct Chat_reader_endpoint
+{
+    Handle pipe;
+};
+
 std::unique_ptr<Wake_runtime> start_wake_runtime(const std::string& token, const std::vector<std::string>& native_argv)
 {
     if (native_argv.empty() || pipe_name(token).empty()) return {};
-    auto runtime = std::make_unique<Windows_wake_runtime>();
-    runtime->server = create_owned_pipe(pipe_name(token), PIPE_ACCESS_DUPLEX, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE);
+    auto runtime = std::make_unique<Windows_wake_runtime>(pipe_name(token));
     runtime->job.reset(CreateJobObjectW(nullptr, nullptr));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -602,7 +665,7 @@ std::unique_ptr<Wake_runtime> start_wake_runtime(const std::string& token, const
 }
 
 Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader)
 {
     Wake_channel_result result;
     const auto name = pipe_name(token);
@@ -646,6 +709,10 @@ Wake_channel_result exchange_wake_request(std::string_view token, std::string_vi
         response.append(operation.received(*read));
         if (read->error == ERROR_SUCCESS) {
             result.response = std::move(response);
+            if (reader) {
+                *reader = std::make_shared<Chat_reader_endpoint>();
+                (*reader)->pipe = std::move(pipe);
+            }
             return result;
         }
         deadline = Clock::now() + k_request_wait;

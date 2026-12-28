@@ -120,6 +120,9 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
         const auto events = runtime->poll();
         if (events.exit_code) return *events.exit_code;
         if (events.request_disconnected) chat.abandon();
+        if (events.reader_disconnected) {
+            chat.close("native_chat_reader_lost");
+        }
         if (events.request_disconnected && request) {
             // Once a caller leaves, do not turn a late resident lookup into a
             // fresh submission. A partially written prompt remains uncertain;
@@ -128,8 +131,10 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
             request.reset();
         }
         for (const auto& line : events.control_lines) {
-            chat.receive(line);
-            send(protocol.receive(line));
+            // Both subscribers see the same ACP line, including large media.
+            const auto frame = parse_message(line).value_or(Json{});
+            chat.receive(frame);
+            send(protocol.receive(frame));
         }
         if (events.control_closed) {
             consume_results(protocol.transport_closed("native_control_closed"));
@@ -213,7 +218,9 @@ int serve(const std::string& token, const std::vector<std::string>& native_argv)
             chat.close("native_control_write_failed");
             consume_results(protocol.transport_closed("native_control_write_failed"));
         }
-        if (const auto result = chat.take_reply()) reply(*result);
+        if (const auto result = chat.take_reply()) {
+            runtime->reply(addon::serialize_json(result->value), result->retain_reader);
+        }
         runtime->wait(chat.pending() ? std::optional(Clock::now() + std::chrono::milliseconds(10)) :
             request ? std::optional(request->deadline) : std::nullopt);
     }

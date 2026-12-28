@@ -51,6 +51,7 @@ public:
     Descriptor(const Descriptor&) = delete;
     Descriptor& operator=(const Descriptor&) = delete;
     int get() const { return m_value; }
+    int release() { return std::exchange(m_value, -1); }
     void reset(int value = -1)
     {
         if (m_value >= 0) ::close(m_value);
@@ -350,6 +351,17 @@ public:
         if (result.exit_code.has_value()) return result;
         if (collect_exit(m_control).has_value()) m_control_channel.reset();
 
+        result.reader_disconnected = std::exchange(m_reader_failed, false);
+        if (m_reader.get() >= 0) {
+            // This connection carries no further requests. EOF is definitive
+            // even between pages, when there is no event request in flight.
+            char byte;
+            const auto count = ::recv(m_reader.get(), &byte, 1, 0);
+            if (count >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                m_reader.reset();
+                result.reader_disconnected = true;
+            }
+        }
         read_control(result);
         if (m_client.get() < 0) {
             const int client = accept_socket(m_listener.get());
@@ -363,12 +375,20 @@ public:
         return result;
     }
 
-    void reply(std::string_view bytes) override
+    void reply(std::string_view bytes, bool retain_reader) override
     {
         if (m_client.get() >= 0) {
             std::string response(bytes);
             if (response.empty() || response.back() != '\n') response += '\n';
-            (void)write_bounded(m_client.get(), response);
+            const bool delivered = write_bounded(m_client.get(), response);
+            if (retain_reader) {
+                if (delivered) {
+                    m_reader.reset(m_client.release());
+                }
+                else {
+                    m_reader_failed = true;
+                }
+            }
         }
         m_client.reset();
         m_request.clear();
@@ -458,6 +478,8 @@ private:
     Descriptor m_listener;
     Descriptor m_control_channel;
     Descriptor m_client;
+    Descriptor m_reader;
+    bool m_reader_failed = false;
     pid_t m_leader = -1;
     pid_t m_control = -1;
     pid_t m_tui = -1;
@@ -470,6 +492,11 @@ private:
 };
 
 } // namespace
+
+struct Chat_reader_endpoint
+{
+    Descriptor socket;
+};
 
 std::unique_ptr<Wake_runtime> start_wake_runtime(
     const std::string& token, const std::vector<std::string>& native_argv)
@@ -507,7 +534,7 @@ int run_standalone_native(const std::vector<std::string>& native_argv)
 
 Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
-    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch)
+    const std::function<bool(int)>& wait_for_cancel, const Wake_dispatch& dispatch, Chat_reader_handle* reader)
 {
     Wake_channel_result result;
     if (!valid_token(token) || wait_for_cancel(0)) return result;
@@ -557,7 +584,13 @@ Wake_channel_result exchange_wake_request(
                 deadline = Clock::now() + k_client_wait;
                 const auto newline = response.find('\n', known);
                 if (newline != std::string::npos) {
-                    if (newline + 1 == response.size()) result.response = response.substr(0, newline);
+                    if (newline + 1 == response.size()) {
+                        result.response = response.substr(0, newline);
+                        if (reader) {
+                            *reader = std::make_shared<Chat_reader_endpoint>();
+                            (*reader)->socket.reset(channel.release());
+                        }
+                    }
                     return result;
                 }
                 continue;

@@ -20,6 +20,7 @@ struct Wake_poll
     std::optional<std::string> request;
     bool control_closed = false;
     bool request_disconnected = false;
+    bool reader_disconnected = false;
     std::optional<int> exit_code;
 };
 
@@ -30,7 +31,7 @@ public:
     virtual bool write_control(std::string_view bytes) = 0;
     virtual Wake_poll poll() = 0;
     virtual void wait(std::optional<std::chrono::steady_clock::time_point> deadline) = 0;
-    virtual void reply(std::string_view bytes) = 0;
+    virtual void reply(std::string_view bytes, bool retain_reader = false) = 0;
 };
 
 std::unique_ptr<Wake_runtime> start_wake_runtime(
@@ -43,6 +44,11 @@ struct Wake_channel_result
     bool request_written = false;
 };
 
+// Keep the first successful list/open connection until the reader exits.
+// Later requests, including view closure, have independent short lifetimes.
+struct Chat_reader_endpoint;
+using Chat_reader_handle = std::shared_ptr<Chat_reader_endpoint>;
+
 // Used by the shared chat channel to fence only the first nonblocking write
 // against subscription retirement. The remaining exchange keeps its receipt.
 using Wake_dispatch = std::function<bool(const std::function<bool()>&)>;
@@ -50,7 +56,8 @@ using Wake_dispatch = std::function<bool(const std::function<bool()>&)>;
 Wake_channel_result exchange_wake_request(
     std::string_view token, std::string_view request,
     const std::function<bool(int)>& wait_for_cancel,
-    const Wake_dispatch& dispatch = {});
+    const Wake_dispatch& dispatch = {},
+    Chat_reader_handle* reader = nullptr);
 
 inline Wake_channel_result exchange_wake_request(std::string_view token, std::string_view request,
     logonomic::cli_addon::Invocation_context& context)

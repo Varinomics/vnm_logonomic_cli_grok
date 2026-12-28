@@ -81,7 +81,7 @@ struct Protocol
 
     Protocol()
     {
-        native.receive(R"({"jsonrpc":"2.0","id":"logonomic-wake-initialize","result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true}},"_meta":{"agentInstanceId":"owned-leader"}}})");
+        native.receive(parse(R"({"jsonrpc":"2.0","id":"logonomic-wake-initialize","result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true}},"_meta":{"agentInstanceId":"owned-leader"}}})"));
     }
 
     void request(const char* operation, Json payload)
@@ -90,19 +90,20 @@ struct Protocol
             {"consumer", Json(consumer)}, {"native_instance", Json("owned-leader")}, {"payload", std::move(payload)}}));
     }
 
-    Json reply()
+    Json reply(bool expect_reader = false)
     {
         auto reply = native.take_reply();
         require(reply.has_value(), "private request did not finish");
-        require(j::text(*reply, "native_instance") == "owned-leader", "reply lost native instance");
-        reply->erase("native_instance");
-        return *reply;
+        require(reply->retain_reader == expect_reader, "reader ownership changed outside first admission");
+        require(j::text(reply->value, "native_instance") == "owned-leader", "reply lost native instance");
+        reply->value.erase("native_instance");
+        return std::move(reply->value);
     }
 
     void response(const Json& query, Json result)
     {
-        native.receive(addon::serialize_json(j::object({{"jsonrpc", Json("2.0")},
-            {"id", j::member(query, "id")}, {"result", std::move(result)}})));
+        native.receive(j::object({{"jsonrpc", Json("2.0")},
+            {"id", j::member(query, "id")}, {"result", std::move(result)}}));
     }
 
     void roster(const Json& query)
@@ -110,7 +111,7 @@ struct Protocol
         response(query, parse(R"({"result":{"sessions":[{"sessionId":"saved","title":"Saved","resident":false,"activity":"dormant","origin":{"kind":"local"}},{"sessionId":"native-session","title":"Original terminal","resident":true,"activity":"idle","origin":{"kind":"local"}},{"sessionId":"remote","title":"Remote","resident":true,"activity":"idle","origin":{"kind":"remote"}}]}})"));
     }
 
-    void open()
+    void open(bool first_reader = true)
     {
         request("chat-open", j::object({{"stream_id", Json(stream)}, {"conversation_id", Json("native-session")}}));
         const auto query = parse(native.take_write());
@@ -121,7 +122,7 @@ struct Protocol
         require(j::text(subscribe, "method") == "_x.ai/session/info" &&
             j::text(j::member(subscribe, "params"), "sessionId") == "native-session", "open did not subscribe to selected actor");
         response(subscribe, parse(R"({"result":{"sessionId":"native-session","cwd":"/work","data":{}}})"));
-        const auto opened = addon::decode_session_chat_open_result(reply(), nullptr);
+        const auto opened = addon::decode_session_chat_open_result(reply(first_reader), nullptr);
         require(opened && opened->available && opened->stream_id == stream, "open did not satisfy shared contract");
     }
 };
@@ -131,13 +132,13 @@ void native_protocol(const std::vector<Json>& interactions)
     Protocol fixture;
     fixture.request("chat-list", parse(R"({"cursor":"","limit":32})"));
     fixture.roster(parse(fixture.native.take_write()));
-    const auto listed = addon::decode_session_chat_list_result(fixture.reply(), nullptr);
+    const auto listed = addon::decode_session_chat_list_result(fixture.reply(true), nullptr);
     require(listed && listed->available && listed->candidates.size() == 1 &&
         listed->candidates.front().id == "native-session", "dormant or remote conversation advertised");
-    fixture.open();
+    fixture.open(false);
     fixture.request("chat-events", parse(R"({"cursor":"0"})"));
     require(fixture.native.take_write().empty() && !fixture.native.take_reply(), "idle event read acquired native history");
-    fixture.native.receive(addon::serialize_json(chunk("event-one", "Hello")));
+    fixture.native.receive(chunk("event-one", "Hello"));
     fixture.native.tick();
     const auto page = fixture.reply();
     require(j::member(page, "events").as_array().size() == 1, "native event not delivered");
@@ -153,8 +154,8 @@ void native_protocol(const std::vector<Json>& interactions)
         j::text(j::member(prompt, "params"), "sessionId") == "native-session", "text retargeted or bypassed native prompt");
     require(!fixture.native.take_reply(), "writing bytes claimed acceptance");
     const auto prompt_id = j::text(j::member(j::member(prompt, "params"), "_meta"), "promptId");
-    fixture.native.receive(addon::serialize_json(event("_x.ai/queue/changed", j::object({
-        {"sessionId", Json("native-session")}, {"runningPromptId", Json(prompt_id)}, {"entries", Json::array()}}))));
+    fixture.native.receive(event("_x.ai/queue/changed", j::object({
+        {"sessionId", Json("native-session")}, {"runningPromptId", Json(prompt_id)}, {"entries", Json::array()}})));
     const auto accepted = fixture.reply();
     const auto receipt = addon::decode_session_chat_mutation_result(accepted, nullptr);
     require(receipt && receipt->disposition == addon::Session_chat_disposition::ACCEPTED &&
@@ -166,8 +167,8 @@ void native_protocol(const std::vector<Json>& interactions)
     fixture.request("chat-submit", changed);
     require(j::text(fixture.reply(), "disposition") == "rejected", "operation identity accepted different input");
 
-    fixture.native.receive(addon::serialize_json(interactions[0]));
-    fixture.native.receive(addon::serialize_json(interactions[1]));
+    fixture.native.receive(interactions[0]);
+    fixture.native.receive(interactions[1]);
     const auto permission = grok::chat_request(interactions[1]);
     require(permission.has_value(), "native permission did not decode");
     const auto response = j::object({{"stream_id", Json(fixture.stream)},
@@ -180,12 +181,12 @@ void native_protocol(const std::vector<Json>& interactions)
     require(j::text(fixture.reply(), "disposition") == "uncertain", "unacknowledged reverse response claimed to win");
     fixture.request("chat-respond", response);
     require(j::text(fixture.reply(), "disposition") == "uncertain" && fixture.native.take_write().empty(), "response replay dispatched again");
-    fixture.native.receive(addon::serialize_json(interactions[9]));
+    fixture.native.receive(interactions[9]);
     auto stale = response;
     stale.set("operation_id", Json(addon::random_nonce_hex()));
     fixture.request("chat-respond", stale);
     require(j::text(fixture.reply(), "disposition") == "unavailable" && fixture.native.take_write().empty(), "withdrawn response dispatched");
-    fixture.native.receive(addon::serialize_json(interactions[1]));
+    fixture.native.receive(interactions[1]);
     fixture.request("chat-respond", stale);
     require(j::text(fixture.reply(), "disposition") == "unavailable", "late reverse RPC revived a withdrawn guard");
 
@@ -196,10 +197,33 @@ void native_protocol(const std::vector<Json>& interactions)
     require(j::member(fixture.reply(), "available") == Json(false), "closed subscription was revived");
     fixture.request("chat-submit", input);
     require(fixture.reply() == accepted, "closure relabelled original admission receipt");
-    fixture.native.receive(R"({"jsonrpc":"2.0","id":"logonomic-wake-initialize","result":{"protocolVersion":1,"_meta":{"agentInstanceId":"owned-leader"}}})");
+    fixture.native.receive(parse(R"({"jsonrpc":"2.0","id":"logonomic-wake-initialize","result":{"protocolVersion":1,"_meta":{"agentInstanceId":"owned-leader"}}})"));
     fixture.request("chat-list", parse(R"({"cursor":"","limit":32})"));
     require(j::member(fixture.reply(), "available") == Json(false) && fixture.native.take_write().empty(),
         "a reconnected native initialize revived selected authority");
+}
+
+void cancelled_first_open()
+{
+    Protocol fixture;
+    fixture.request("chat-open", j::object({
+        {"stream_id", Json(fixture.stream)}, {"conversation_id", Json("native-session")}}));
+    const auto query = parse(fixture.native.take_write());
+    fixture.native.receive(chunk("before-admission", "Unclaimed event"));
+    fixture.native.abandon();
+    fixture.roster(query);
+    require(fixture.native.take_write().empty() && !fixture.native.take_reply(),
+        "a cancelled initial roster lookup established a subscription");
+
+    fixture.consumer = addon::random_nonce_hex();
+    fixture.open();
+    const auto current = chunk("after-admission", "Admitted event");
+    fixture.native.receive(current);
+    fixture.request("chat-events", parse(R"({"cursor":"0"})"));
+    const auto page    = fixture.reply();
+    const auto& frames = j::member(page, "events").as_array();
+    require(frames.size() == 1 && frames.front() == current && j::text(page, "cursor") == "1",
+        "a cancelled first open passed provisional events to another reader");
 }
 
 // The stdio client and leader protocol linked in docs/session_chat.md
@@ -208,8 +232,8 @@ void form_response_size(const std::vector<Json>& interactions)
 {
     Protocol fixture;
     fixture.open();
-    fixture.native.receive(addon::serialize_json(interactions[6]));
-    fixture.native.receive(addon::serialize_json(interactions[7]));
+    fixture.native.receive(interactions[6]);
+    fixture.native.receive(interactions[7]);
     const auto form = grok::chat_request(interactions[7]);
     require(form && form->method == "x.ai/mcp/elicit", "native form did not decode");
     const auto respond = [&](std::string value) {
@@ -245,8 +269,8 @@ void messages_of_any_length()
         const auto sent = grok::parse_message(line);
         require(sent && j::member(j::member(*sent, "params"), "prompt") == prompt, "prompt did not reach Grok whole");
         const auto prompt_id = j::text(j::member(j::member(*sent, "params"), "_meta"), "promptId");
-        fixture.native.receive(addon::serialize_json(event("_x.ai/queue/changed", j::object({
-            {"sessionId", Json("native-session")}, {"runningPromptId", Json(prompt_id)}, {"entries", Json::array()}}))));
+        fixture.native.receive(event("_x.ai/queue/changed", j::object({
+            {"sessionId", Json("native-session")}, {"runningPromptId", Json(prompt_id)}, {"entries", Json::array()}})));
         require(j::text(fixture.reply(), "disposition") == "accepted", "native queue admission was lost");
         return line;
     };
@@ -334,11 +358,11 @@ void a_conversation_of_any_length()
     const std::string long_answer(12 * 1024 * 1024, 'x');
     for (std::size_t message = 0; message < messages; ++message) {
         const auto number = std::to_string(message);
-        fixture.native.receive(addon::serialize_json(
-            chunk("event-" + number, "Message " + number, "user_message_chunk", ("turn-" + number).c_str())));
+        fixture.native.receive(
+            chunk("event-" + number, "Message " + number, "user_message_chunk", ("turn-" + number).c_str()));
     }
-    fixture.native.receive(addon::serialize_json(chunk("event-long", long_answer)));
-    fixture.native.receive(addon::serialize_json(chunk("event-last", " The end.")));
+    fixture.native.receive(chunk("event-long", long_answer));
+    fixture.native.receive(chunk("event-last", " The end."));
 
     std::string cursor = "0";
     for (std::size_t received = 0; received < messages + 2;) {
@@ -480,6 +504,7 @@ int main(int argc, char** argv)
         for (std::string line; std::getline(input, line);) interactions.push_back(parse(line));
         require(interactions.size() >= 10, "interaction fixture unavailable");
         native_protocol(interactions);
+        cancelled_first_open();
         form_response_size(interactions);
         messages_of_any_length();
         a_conversation_of_any_length();

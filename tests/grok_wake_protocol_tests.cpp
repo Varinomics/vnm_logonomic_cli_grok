@@ -35,13 +35,13 @@ Json request(const std::string& bytes)
     return *value;
 }
 
-std::string reply(const Json& query, Json result)
+Json reply(const Json& query, Json result)
 {
-    return addon::serialize_json(json_util::object({
-        {"jsonrpc", Json("2.0")}, {"id", json_util::member(query, "id")}, {"result", std::move(result)}}));
+    return json_util::object({
+        {"jsonrpc", Json("2.0")}, {"id", json_util::member(query, "id")}, {"result", std::move(result)}});
 }
 
-std::string info_reply(const Json& query, const char* session = "original-session", const char* cwd = "/work")
+Json info_reply(const Json& query, const char* session = "original-session", const char* cwd = "/work")
 {
     // Observed on native Windows Grok 1.0.52. The roster includes dormant
     // persisted sessions too; residency and exact identity must both match.
@@ -52,7 +52,7 @@ std::string info_reply(const Json& query, const char* session = "original-sessio
     return reply(query, json_util::object({{"result", json_util::object({{"sessions", std::move(sessions)}})}}));
 }
 
-std::string queued(const char* session, const char* notification, bool running = false)
+Json queued(const char* session, const char* notification, bool running = false)
 {
     auto params = json_util::object({{"sessionId", Json(session)}, {"entries", Json::array()}});
     if (running) {
@@ -63,8 +63,8 @@ std::string queued(const char* session, const char* notification, bool running =
         entries.push_back(json_util::object({{"id", Json(notification)}, {"kind", Json("prompt")}}));
         params.set("entries", std::move(entries));
     }
-    return addon::serialize_json(json_util::object({
-        {"jsonrpc", Json("2.0")}, {"method", Json("_x.ai/queue/changed")}, {"params", std::move(params)}}));
+    return json_util::object({
+        {"jsonrpc", Json("2.0")}, {"method", Json("_x.ai/queue/changed")}, {"params", std::move(params)}});
 }
 
 void initialize(Wake_protocol& protocol)
@@ -155,13 +155,35 @@ void permission_requests_remain_interactive()
     prepare_prompt(protocol);
     protocol.prompt_write_started();
     for (const char* method : {"session/request_permission", "_x.ai/ask_user_question", "_x.ai/approve_plan"}) {
-        const auto exchange = protocol.receive(addon::serialize_json(json_util::object({
+        const auto exchange = protocol.receive(json_util::object({
             {"jsonrpc", Json("2.0")}, {"id", Json("native-callback")},
-            {"method", Json(method)}, {"params", json_util::object({{"sessionId", Json("original-session")}})}})));
+            {"method", Json(method)}, {"params", json_util::object({{"sessionId", Json("original-session")}})}}));
         require(exchange.stdin_bytes.empty() && exchange.results.empty(),
             "control client answered or resolved an interactive callback");
     }
     require_result(protocol.receive(queued("original-session", "mailbox-17")), Wake_outcome::ACCEPTED);
+}
+
+void native_chat_during_wake()
+{
+    Wake_protocol protocol;
+    initialize(protocol);
+    inspect(protocol);
+    prepare_prompt(protocol);
+    protocol.prompt_write_started();
+
+    // This text and the escaped ACP envelope fit in the leader's 64 MiB frame.
+    std::string line = R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"original-session",)"
+        R"("update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":")";
+    line.append(17 * 1024 * 1024, 'x');
+    line += R"("}}}})";
+    const auto frame = grok::parse_message(line);
+    require(frame.has_value(), "large native chat update was invalid JSON");
+    const auto update = protocol.receive(*frame);
+    require(update.results.empty() && protocol.initialized(),
+        "a legal chat update ended wake before the native queue acknowledgement");
+    require_result(protocol.receive(queued("original-session", "mailbox-17")), Wake_outcome::ACCEPTED);
+    inspect(protocol);
 }
 
 void startup_and_session_identity()
@@ -206,7 +228,7 @@ void roster_rejects_nonresident_or_remote_sessions()
         initialize(protocol);
         protocol.confirm_session("original-session");
         const auto query = request(protocol.inspect("original-session", "/work").stdin_bytes);
-        auto response = request(info_reply(query));
+        auto response = info_reply(query);
         auto sessions = json_util::member(json_util::member(json_util::member(response, "result"), "result"), "sessions");
         auto& row = sessions.as_array().front();
         const std::string kind = invalid;
@@ -215,7 +237,7 @@ void roster_rejects_nonresident_or_remote_sessions()
         else if (kind == "nonresident") row.set("resident", Json(false));
         else row.set("activity", Json(kind));
         response.set("result", json_util::object({{"result", json_util::object({{"sessions", std::move(sessions)}})}}));
-        const auto exchange = protocol.receive(addon::serialize_json(response));
+        const auto exchange = protocol.receive(response);
         require(exchange.stdin_bytes.empty() && !protocol.ready(), "unqualified native roster row was admitted");
     }
 
@@ -223,14 +245,14 @@ void roster_rejects_nonresident_or_remote_sessions()
     initialize(protocol);
     protocol.confirm_session("original-session");
     const auto query = request(protocol.inspect("original-session", "/work").stdin_bytes);
-    auto response = request(info_reply(query));
+    auto response = info_reply(query);
     auto sessions = json_util::member(json_util::member(json_util::member(response, "result"), "result"), "sessions");
     sessions.as_array().insert(sessions.as_array().begin(), json_util::object({
         {"sessionId", Json("first-unrelated-session")}, {"cwd", Json("/elsewhere")},
         {"resident", Json(true)}, {"activity", Json("idle")},
         {"origin", json_util::object({{"kind", Json("local")}})}}));
     response.set("result", json_util::object({{"result", json_util::object({{"sessions", std::move(sessions)}})}}));
-    protocol.receive(addon::serialize_json(response));
+    protocol.receive(response);
     require(protocol.ready(), "inspection selected the first session instead of the exact target");
 }
 
@@ -287,7 +309,7 @@ void transport_outcomes()
     inspect(malformed);
     prepare_prompt(malformed);
     malformed.prompt_write_started();
-    require_result(malformed.receive("not JSON"), Wake_outcome::UNCERTAIN);
+    require_result(malformed.receive(grok::parse_message("not JSON").value_or(Json{})), Wake_outcome::UNCERTAIN);
 }
 
 void retained_notification_capacity()
@@ -395,6 +417,7 @@ int main()
         abandoned_notification_retries();
         retained_notification_capacity();
         native_directory_identity();
+        native_chat_during_wake();
         std::cout << "Grok native wake protocol tests passed\n";
         return 0;
     }

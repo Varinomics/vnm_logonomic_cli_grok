@@ -1,8 +1,10 @@
 #include "grok_wake_transport.h"
+#include "grok_chat_projection.h"
 #include "grok_json.h"
 
 #include <logonomic_cli_addon/ids.h>
 #include <logonomic_cli_addon/package_source.h>
+#include <logonomic_cli_addon/session_chat.h>
 #include <logonomic_cli_addon/session_wake.h>
 #include <windows.h>
 #include <tlhelp32.h>
@@ -79,6 +81,37 @@ void emit(const Json& value)
         written == line.size(), "native fixture output failed");
 }
 
+std::string form_text()
+{
+    // The entire first piece fits in the native pipe. Two more must drain.
+    return std::string(3 * 65536, 'a') + "End of form";
+}
+
+void emit_chunk(std::string text)
+{
+    auto frame = json::parse(R"({
+        "jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"native-session","update":{"sessionUpdate":"agent_message_chunk",
+            "content":{"type":"text"}}}})").value();
+    frame.find("params")->find("update")->find("content")->set("text", Json(std::move(text)));
+    emit(frame);
+}
+
+void emit_form()
+{
+    emit(json::parse(R"({
+        "jsonrpc":"2.0","method":"_x.ai/session_notification",
+        "params":{"method":"x.ai/session_notification","params":{
+            "sessionId":"native-session","update":{"sessionUpdate":"pending_interaction",
+            "tool_call_id":"call-form","kind":"mcp_elicitation"}}}})").value());
+    emit(json::parse(R"({
+        "jsonrpc":"2.0","id":34,"method":"_x.ai/mcp/elicit",
+        "params":{"method":"x.ai/mcp/elicit","params":{
+            "message":"Provide the report.","sessionId":"native-session","toolCallId":"call-form",
+            "serverName":"review","mode":"form","requestedSchema":{
+                "type":"object","properties":{"text":{"type":"string"}}}}}})").value());
+}
+
 int native_peer(const std::vector<std::string>& args)
 {
     const auto socket = std::find(args.begin(), args.end(), "--leader-socket");
@@ -109,6 +142,8 @@ int native_peer(const std::vector<std::string>& args)
     }).detach();
     auto read_allowed = event(token, "read-allowed", true);
     auto read_paused  = event(token, "read-paused");
+    auto form_requested = event(token, "form-requested");
+    auto form_received  = event(token, "form-received");
     auto response_allowed = event(token, "response-allowed", true);
     auto prompt_seen = event(token, "prompt-seen");
     auto control_initialized = event(token, "control-initialized");
@@ -116,6 +151,15 @@ int native_peer(const std::vector<std::string>& args)
         const auto query = grok::parse_message(line);
         require(query.has_value(), "native fixture input was not JSON");
         const auto method = json::text(*query, "method");
+        if (json::member(*query, "id") == Json(34)) {
+            const auto& form = json::member(json::member(*query, "result"), "result");
+            require(!query->find("method") && json::text(form, "outcome") == "accept" &&
+                json::text(json::member(form, "content"), "text") == form_text(),
+                "native form response changed");
+            SetEvent(form_received.get());
+            emit_chunk(std::string(17 * 1024 * 1024, 'x'));
+            continue;
+        }
         if (method == "test/pause") {
             ResetEvent(read_allowed.get());
             SetEvent(read_paused.get());
@@ -150,6 +194,15 @@ int native_peer(const std::vector<std::string>& args)
                 {"origin", json::object({{"kind", Json("local")}})}}));
             result = json::object({{"result", json::object({{"sessions", std::move(sessions)}})}});
         }
+        else if (method == "_x.ai/session/info") {
+            if (WaitForSingleObject(form_requested.get(), 0) == WAIT_OBJECT_0) {
+                emit_form();
+            }
+            else {
+                emit_chunk("During subscription");
+            }
+            result = json::object({{"result", json::object({{"sessionId", Json("native-session")}})}});
+        }
         else if (method == "session/prompt") {
             SetEvent(prompt_seen.get());
             WaitForSingleObject(response_allowed.get(), INFINITE);
@@ -163,6 +216,11 @@ int native_peer(const std::vector<std::string>& args)
             {"result", std::move(result)}}));
         if (method == "initialize") {
             SetEvent(control_initialized.get());
+        }
+        if (method == "_x.ai/session/info" && WaitForSingleObject(form_requested.get(), 0) == WAIT_OBJECT_0) {
+            ResetEvent(read_allowed.get());
+            SetEvent(read_paused.get());
+            WaitForSingleObject(read_allowed.get(), INFINITE);
         }
     }
     return 0;
@@ -183,29 +241,48 @@ struct Peers
     Handle tui_ready = event(token, "tui-ready");
     Handle read_allowed = event(token, "read-allowed", true);
     Handle read_paused = event(token, "read-paused");
+    Handle form_requested = event(token, "form-requested");
+    Handle form_received  = event(token, "form-received");
     Handle response_allowed = event(token, "response-allowed", true);
     Handle prompt_seen = event(token, "prompt-seen");
     Handle control_initialized = event(token, "control-initialized");
 };
+
+HANDLE start_hidden(const std::string& executable, std::wstring arguments)
+{
+    std::wstring command = quote(executable) + L" " + arguments;
+    SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+    Handle null(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security, OPEN_EXISTING, 0, nullptr));
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = startup.hStdOutput = startup.hStdError = null.get();
+    PROCESS_INFORMATION process{};
+    require(CreateProcessW(wide(executable).c_str(), command.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process), "fixture process creation failed");
+    CloseHandle(process.hThread);
+    return process.hProcess;
+}
+
+Json private_request(const std::string& token, const Json& request, grok::Chat_reader_handle* reader = nullptr)
+{
+    const auto response = grok::exchange_wake_request(token, addon::serialize_json(request), [](int delay) {
+        if (delay) { Sleep((DWORD)delay); }
+        return false;
+    }, {}, reader);
+    require(response.response.has_value(), "bridge exchange lost its response");
+    const auto parsed = grok::parse_message(*response.response);
+    require(parsed.has_value(), "bridge response was not JSON");
+    return *parsed;
+}
 
 class Session : public Peers
 {
 public:
     Session(const std::string& bridge, const std::string& peer)
     {
-        std::wstring command = quote(bridge) + L" --serve " + wide(token) + L" " + quote(peer);
-        SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
-        Handle null(CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &security, OPEN_EXISTING, 0, nullptr));
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        startup.dwFlags = STARTF_USESTDHANDLES;
-        startup.hStdInput = startup.hStdOutput = startup.hStdError = null.get();
-        PROCESS_INFORMATION process{};
-        require(CreateProcessW(wide(bridge).c_str(), command.data(), nullptr, nullptr, TRUE,
-            CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process), "bridge process creation failed");
-        m_process = process.hProcess;
-        CloseHandle(process.hThread);
+        m_process = start_hidden(bridge, L"--serve " + wide(token) + L" " + quote(peer));
         require(WaitForSingleObject(tui_ready.get(), 12000) == WAIT_OBJECT_0, "native TUI did not start");
     }
 
@@ -223,17 +300,7 @@ public:
 
     HANDLE process() const { return m_process; }
 
-    Json exchange(const Json& request)
-    {
-        const auto response = grok::exchange_wake_request(token, addon::serialize_json(request), [](int delay) {
-            if (delay) { Sleep((DWORD)delay); }
-            return false;
-        });
-        require(response.response.has_value(), "bridge exchange lost its response");
-        const auto parsed = json::parse(*response.response);
-        require(parsed.has_value(), "bridge response was not JSON");
-        return *parsed;
-    }
+    Json exchange(const Json& request) { return private_request(token, request); }
 
     Json request(bool notify, const std::string& id = "mailbox-17") const
     {
@@ -267,6 +334,166 @@ public:
 private:
     HANDLE m_process = nullptr;
 };
+
+class Chat_client
+{
+public:
+    explicit Chat_client(std::string token, std::string consumer = addon::random_nonce_hex())
+    :
+        m_token(std::move(token)),
+        m_consumer(std::move(consumer))
+    {}
+
+    Json request(const char* operation, Json payload)
+    {
+        grok::Chat_reader_handle reader;
+        const auto result = private_request(m_token, json::object({
+            {"operation", Json(operation)}, {"token", Json(m_token)}, {"consumer", Json(m_consumer)},
+            {"native_instance", Json("fixture-leader")}, {"payload", std::move(payload)}}),
+            m_reader ? nullptr : &reader);
+        if (reader && json::member(result, "available") == Json(true)) {
+            m_reader = std::move(reader);
+        }
+        return result;
+    }
+
+    Json open(const std::string& stream, const char* session = "native-session")
+    {
+        return request("chat-open", json::object({
+            {"stream_id", Json(stream)}, {"conversation_id", Json(session)}}));
+    }
+
+    Json list() { return request("chat-list", json::object({{"cursor", Json("")}, {"limit", Json(1)}})); }
+
+    Json events(const std::string& cursor = "0")
+    {
+        return request("chat-events", json::object({{"cursor", Json(cursor)}}));
+    }
+
+private:
+    std::string m_token;
+    std::string m_consumer;
+    grok::Chat_reader_handle m_reader;
+};
+
+void answer_form(const std::string& bridge, const std::string& peer, bool drain)
+{
+    Session session(bridge, peer);
+    session.initialize();
+    SetEvent(session.form_requested.get());
+    Chat_client chat{session.token};
+    const auto stream = addon::random_nonce_hex();
+    require(json::member(chat.open(stream), "available") == Json(true), "form chat did not open");
+    require(WaitForSingleObject(session.read_paused.get(), 3000) == WAIT_OBJECT_0,
+        "native form reader did not pause");
+    const auto page   = chat.events();
+    const auto& lines = json::member(page, "events");
+    require(lines.is_array() && lines.as_array().size() == 2, "native form and guard were not delivered");
+    const auto form = grok::chat_request(lines.as_array().back());
+    require(form && form->request.kind == addon::Session_chat_request_kind::FORM, "native form did not decode");
+    const auto answer = addon::encode_session_chat_respond_request({
+        stream, addon::random_nonce_hex(), form->request.id, 1, addon::Session_chat_response_kind::ANSWER,
+        json::object({{"text", Json(form_text())}})});
+    require(addon::decode_session_chat_respond_request(answer, nullptr).has_value(), "invalid SDK form answer");
+
+    // The adapter closes the request pipe as soon as its receipt arrives.
+    const auto receipt = chat.request("chat-respond", answer);
+    if (drain) {
+        SetEvent(session.read_allowed.get());
+    }
+    require(json::text(receipt, "disposition") == "uncertain", "a form receipt claimed native acceptance");
+    const auto roster = chat.list();
+    if (!drain) {
+        require(json::member(roster, "available") == Json(false) &&
+            json::text(roster, "reason") == "native_control_closed",
+            "a stalled native write left chat control available");
+        return;
+    }
+    if (json::member(roster, "available") != Json(true)) {
+        std::cerr << "Native control reported " << json::text(roster, "reason")
+            << ", whole form received " << (WaitForSingleObject(session.form_received.get(), 0) == WAIT_OBJECT_0)
+            << '\n';
+    }
+    require(json::member(roster, "available") == Json(true), "chat lost native control after the form receipt");
+    require(WaitForSingleObject(session.form_received.get(), 0) == WAIT_OBJECT_0,
+        "the next request overtook an incomplete native form");
+    require(chat.request("chat-respond", answer) == receipt, "form replay changed the original receipt");
+    const auto following = chat.events(json::text(page, "cursor"));
+    const auto& updates  = json::member(following, "events");
+    require(updates.is_array() && updates.as_array().size() == 1, "post-form event did not arrive alone");
+    const auto& update  = json::member(json::member(updates.as_array().front(), "params"), "update");
+    const auto& content = json::member(update, "content");
+    require(json::text(content, "text") == std::string(17 * 1024 * 1024, 'x'), "post-form event changed");
+    require(json::member(session.exchange(session.request(false)), "available") == Json(true),
+        "a legal post-form chat event stopped wake");
+}
+
+void form_delivery(const std::string& bridge, const std::string& peer)
+{
+    answer_form(bridge, peer, true);
+    answer_form(bridge, peer, false);
+}
+
+void reader_process(const std::string& token, const std::string& consumer)
+{
+    Chat_client chat{token, consumer};
+    const auto stream = addon::random_nonce_hex();
+    require(json::member(chat.open(stream), "available") == Json(true), "reader did not open");
+    chat.request("chat-close", json::object({{"stream_id", Json(stream)}}));
+    const auto page   = chat.events();
+    const auto& lines = json::member(page, "events");
+    require(lines.is_array() && lines.as_array().size() == 1, "closing a view lost its subscribed event");
+    require(json::member(chat.open(addon::random_nonce_hex()), "available") == Json(true),
+        "the live reader could not reopen a view");
+    // Stop between requests, without running any client cleanup.
+    ExitProcess(0);
+}
+
+void reader_loss(const std::string& bridge, const std::string& peer)
+{
+    Session session(bridge, peer);
+    session.initialize();
+    const auto consumer = addon::random_nonce_hex();
+    Chat_client observer{session.token, consumer};
+    Handle reader(start_hidden(peer, L"--reader " + wide(session.token) + L" " + wide(consumer)));
+    DWORD status = 0;
+    require(WaitForSingleObject(reader.get(), 12000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(reader.get(), &status) && status == 0,
+        "live reader lost events or could not close and reopen its view");
+    for (const auto* id : {"after-exit-one", "after-exit-two"}) {
+        const auto wake = session.exchange(session.request(true, id));
+        require(json::text(wake, "disposition") == "accepted", "reader exit disabled native wake");
+    }
+    const auto page = observer.events();
+    require(addon::serialize_json(page).find("after-exit-two") == std::string::npos,
+        "the bridge queued both later wake events for a reader that had exited");
+    require(json::member(page, "available") == Json(false),
+        "the bridge retained chat authority after its sole reader exited");
+}
+
+void failed_admission(const std::string& bridge, const std::string& peer)
+{
+    Session session(bridge, peer);
+    session.initialize();
+    Chat_client chat{session.token};
+    const auto missing = chat.open(addon::random_nonce_hex(), "missing-session");
+    require(json::member(missing, "available") == Json(false), "missing actor was available");
+    const auto wake = session.exchange(session.request(true));
+    require(json::text(wake, "disposition") == "accepted", "failed admission disabled native wake");
+    require(json::member(chat.events(), "available") == Json(false),
+        "a failed open retained native events without admitting a reader");
+    const auto consumer = addon::random_nonce_hex();
+    {
+        Chat_client next{session.token, consumer};
+        require(json::member(next.list(), "available") == Json(true), "a failed open kept the reader binding");
+    }
+    // Admission succeeded but the reader stopped before its very first poll.
+    require(json::member(session.exchange(session.request(false)), "available") == Json(true),
+        "reader setup loss disabled wake");
+    Chat_client observer{session.token, consumer};
+    require(json::text(observer.events(), "reason") == "native_chat_reader_lost",
+        "a lost list connection left provisional events live");
+}
 
 Handle connect_client(const std::string& token)
 {
@@ -566,6 +793,9 @@ int main(int argc, char** argv)
         if (std::find(args.begin(), args.end(), "--leader-socket") != args.end()) {
             return native_peer(args);
         }
+        if (args.size() == 3 && args[0] == "--reader") {
+            reader_process(args[1], args[2]);
+        }
         require(args.size() == 2, "usage: --measure|--idle|--session-bridge <bridge>");
         const auto peer = addon::path_to_utf8(std::filesystem::absolute(addon::path_from_utf8(argv[0])));
         if (args[0] == "--measure") {
@@ -580,6 +810,20 @@ int main(int argc, char** argv)
         else {
             require(args[0] == "--session-bridge", "unknown test mode");
             native_contracts(args[1], peer);
+            bool passed = true;
+            for (const auto check : {form_delivery, reader_loss, failed_admission}) {
+                try {
+                    check(args[1], peer);
+                }
+                catch (const std::exception& error) {
+                    std::cerr << error.what() << '\n';
+                    passed = false;
+                }
+            }
+            if (!passed) {
+                return 1;
+            }
+            std::cout << "native form receipt, view lifetime and reader loss passed\n";
         }
         return 0;
     }

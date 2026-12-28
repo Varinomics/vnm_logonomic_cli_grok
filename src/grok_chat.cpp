@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace grok {
@@ -66,6 +67,7 @@ struct Exchange
 {
     std::optional<Json> value;
     bool written = false;
+    Chat_reader_handle reader;
 };
 
 struct Stream
@@ -95,7 +97,9 @@ public:
             {"limit", Json(static_cast<std::int64_t>(request.limit))}}), cancelled);
         if (!response.value) return {};
         const auto result = addon::decode_session_chat_list_result(*response.value, nullptr);
-        if (result && result->available) start_reader();
+        if (result && result->available) {
+            start_reader(std::move(response.reader));
+        }
         return result;
     }
 
@@ -141,7 +145,7 @@ public:
         for (const auto& event : m_retained) stream->projection->event(*parse_message(event));
         m_streams.emplace(request.subscription_id, stream);
         outcome = *decoded;
-        start_reader();
+        start_reader(std::move(response.reader));
         return stream;
     }
 
@@ -168,12 +172,14 @@ private:
     Exchange exchange(std::string operation, Json payload, const Cancel& cancelled, const Wake_dispatch& dispatch = {})
     {
         if (!m_reason.empty()) return {};
+        const bool first_reader = (operation == "chat-list" || operation == "chat-open") && !m_reader.joinable();
         const auto request = j::object({{"operation", Json(std::move(operation))}, {"token", Json(m_token)},
             {"consumer", Json(m_consumer)}, {"native_instance", Json(m_instance)}, {"payload", std::move(payload)}});
+        Exchange result;
         const auto response = exchange_wake_request(m_token, addon::serialize_json(request), [&](int delay) {
             return m_stopping.load() || cancelled(delay);
-        }, dispatch);
-        Exchange result{{}, response.request_written};
+        }, dispatch, first_reader ? &result.reader : nullptr);
+        result.written = response.request_written;
         if (!response.response) {
             if (!m_instance.empty() && !cancelled(0) && !m_stopping.load() && (!dispatch || response.request_written))
                 invalidate("native_chat_transport_closed");
@@ -182,12 +188,12 @@ private:
         result.value = parse_message(*response.response);
         if (!result.value || !result.value->is_object()) {
             invalidate("native_chat_response_invalid");
-            return {std::nullopt, response.request_written};
+            return {std::nullopt, response.request_written, {}};
         }
         const auto instance = j::text(*result.value, "native_instance");
         if ((!m_instance.empty() && instance != m_instance) || instance.size() > 256) {
             invalidate("native_chat_instance_changed");
-            return {std::nullopt, response.request_written};
+            return {std::nullopt, response.request_written, {}};
         }
         if (!instance.empty()) m_instance = instance;
         result.value->erase("native_instance");
@@ -260,10 +266,12 @@ private:
             {"operation_id", Json(request.operation_id)}, {"prompt", std::move(prompt)}}), stream, request.operation_id);
     }
 
-    void start_reader()
+    void start_reader(Chat_reader_handle reader)
     {
         if (m_reader.joinable()) return;
-        m_reader = std::thread([this] {
+        // The lifetime of the thread, including all its failure returns, owns
+        // the admission handle. A closed view still has a draining reader.
+        m_reader = std::thread([this](Chat_reader_handle) {
             const Cancel cancelled = [this](int delay) {
                 if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
                 return m_stopping.load();
@@ -298,7 +306,7 @@ private:
                 // hook delivery. This never acquires native history or roster.
                 if (cancelled(1)) return;
             }
-        });
+        }, std::move(reader));
     }
 
     std::string m_token;

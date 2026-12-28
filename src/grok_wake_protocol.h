@@ -6,7 +6,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -44,7 +43,7 @@ public:
     std::string   initialize();
     Wake_exchange inspect(std::string session_id, std::string cwd);
     Wake_exchange notify(std::string notification_id, std::string prompt);
-    Wake_exchange receive(std::string_view complete_json_line);
+    Wake_exchange receive(const logonomic::cli_addon::Json_value& frame);
 
     // Only an authenticated session observation from this managed launch may
     // confirm the native identity. These methods produce no native RPC.

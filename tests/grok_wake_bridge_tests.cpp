@@ -67,7 +67,7 @@ public:
         return true;
     }
 
-    void reply(std::string_view bytes) override
+    void reply(std::string_view bytes, bool) override
     {
         const auto value = json_util::parse(bytes);
         require(value.has_value(), "bridge replied with invalid JSON");

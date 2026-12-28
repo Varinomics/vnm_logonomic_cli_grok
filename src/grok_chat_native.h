@@ -9,7 +9,6 @@
 #include <map>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace grok {
@@ -24,14 +23,20 @@ inline constexpr std::size_t k_event_page_frames  = 64;
 class Chat_native
 {
 public:
+    struct Reply
+    {
+        Json value;
+        bool retain_reader = false;
+    };
+
     explicit Chat_native(std::string token);
     void request(const Json& request);
-    void receive(std::string_view line);
+    void receive(const Json& frame);
     void abandon();
     void close(std::string reason);
     void tick();
     std::string take_write();
-    std::optional<Json> take_reply();
+    std::optional<Reply> take_reply();
     bool pending() const;
 
 private:
@@ -55,6 +60,7 @@ private:
         bool input_available = true;
         bool dispatched = false;
         Clock::time_point deadline;
+        bool first_reader = false;
     };
     struct Event
     {
@@ -66,7 +72,7 @@ private:
     void finish(Json result);
     void fail(std::string reason);
     void query(std::string method, Json params);
-    void publish(Json event);
+    void publish(const Json& event);
     void events();
     void mutation(Json result);
     void receive_response(const Json& response);
@@ -78,7 +84,7 @@ private:
     std::string m_instance;
     std::string m_reason;
     std::string m_write;
-    std::optional<Json> m_reply;
+    std::optional<Reply> m_reply;
     std::optional<Pending> m_pending;
     std::map<std::string, Stream> m_streams;
     std::map<std::string, Json> m_requests;

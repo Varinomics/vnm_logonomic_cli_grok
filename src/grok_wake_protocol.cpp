@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cassert>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -16,8 +17,6 @@ namespace grok {
 namespace addon = logonomic::cli_addon;
 namespace {
 
-// The same native connection also carries bounded chat media/tool records.
-constexpr std::size_t k_record_limit = 16 * 1024 * 1024;
 constexpr std::size_t k_notification_limit = 4096;
 constexpr std::size_t k_interaction_limit = 4096;
 constexpr const char* k_initialize_id = "logonomic-wake-initialize";
@@ -308,29 +307,22 @@ Wake_exchange Wake_protocol::receive_interaction_request(const Json& request)
     return interaction_exchange(session, call_id, request_id, kind);
 }
 
-Wake_exchange Wake_protocol::receive(std::string_view complete_json_line)
+Wake_exchange Wake_protocol::receive(const Json& frame)
 {
     if (m_closed) {
         return {};
     }
-    if (complete_json_line.size() > k_record_limit) {
-        return fail("native_record_limit");
-    }
-    addon::Json_parse_limits limits;
-    limits.max_bytes = k_record_limit;
-    limits.max_string_bytes = k_record_limit;
-    const auto value = addon::parse_json(complete_json_line, limits, nullptr);
-    if (!value || json_util::text(*value, "jsonrpc") != "2.0") {
+    if (json_util::text(frame, "jsonrpc") != "2.0") {
         return fail("native_record_invalid");
     }
-    if (value->find("method")) {
+    if (frame.find("method")) {
         // Wake only observes attention. Explicit chat responses are handled by
         // the separate, request-bound chat protocol on this same connection.
-        if (value->find("id")) {
-            return receive_interaction_request(*value);
+        if (frame.find("id")) {
+            return receive_interaction_request(frame);
         }
-        const auto method = json_util::text(*value, "method");
-        const auto& params = json_util::member(*value, "params");
+        const auto method  = json_util::text(frame, "method");
+        const auto& params = json_util::member(frame, "params");
         if (method == "_x.ai/session_notification" &&
             json_util::text(params, "method") == "x.ai/session_notification") {
             // Gateway ExtNotification adds both the '_' prefix and a nested
@@ -338,9 +330,7 @@ Wake_exchange Wake_protocol::receive(std::string_view complete_json_line)
             return receive_interaction(json_util::member(params, "params"));
         }
         if (method == "x.ai/session_notification") return receive_interaction(params);
-        if (json_util::text(*value, "method") != "_x.ai/queue/changed" ||
-            !m_pending || !m_pending->write_started)
-        {
+        if (method != "_x.ai/queue/changed" || !m_pending || !m_pending->write_started) {
             return {};
         }
         if (json_util::text(params, "sessionId") != m_session_id) {
@@ -356,10 +346,10 @@ Wake_exchange Wake_protocol::receive(std::string_view complete_json_line)
                         : Wake_exchange{};
     }
 
-    const auto id      = json_util::text(*value, "id");
-    const auto& result = json_util::member(*value, "result");
+    const auto id      = json_util::text(frame, "id");
+    const auto& result = json_util::member(frame, "result");
     if (id == k_initialize_id) {
-        if (!m_initialization_started || m_initialized || value->find("error") ||
+        if (!m_initialization_started || m_initialized || frame.find("error") ||
             json_util::member(result, "protocolVersion") != Json(1))
         {
             return fail("native_initialize_invalid");
@@ -384,7 +374,7 @@ Wake_exchange Wake_protocol::receive(std::string_view complete_json_line)
                 }
             }
         }
-        if (value->find("error") || !resident || ambiguous ||
+        if (frame.find("error") || !resident || ambiguous ||
             json_util::member(*resident, "resident") != Json(true) ||
             json_util::text(json_util::member(*resident, "origin"), "kind") != "local" ||
             json_util::text(*resident, "activity") == "dormant" || json_util::text(*resident, "activity") == "dead" ||

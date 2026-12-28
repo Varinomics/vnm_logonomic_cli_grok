@@ -168,6 +168,16 @@ void transport_contract(const std::string& executable)
         (socket_status.st_mode & 0777) == 0600, "runtime socket is private");
 
     Test_context context;
+    grok::Chat_reader_handle reader;
+    auto admission = std::async(std::launch::async, [&] {
+        return grok::exchange_wake_request(fixture.m_token, R"({"id":"reader"})",
+            [&](int delay) { return context.wait_for_cancel(delay); }, {}, &reader);
+    });
+    require(await_request(fixture).request == R"({"id":"reader"})", "reader admission reached the socket");
+    fixture.m_runtime->reply(R"({"available":true})", true);
+    require(admission.get().response == R"({"available":true})" && reader,
+        "the first private connection survived reader admission");
+
     auto result = std::async(std::launch::async, [&]() {
         return grok::exchange_wake_request(fixture.m_token, "{\"id\":1}", context);
     });
@@ -176,6 +186,10 @@ void transport_contract(const std::string& executable)
     fixture.m_runtime->reply("{\"accepted\":true}");
     const auto response = result.get();
     require(response.request_written && response.response == "{\"accepted\":true}", "private response delivered");
+    require(!fixture.m_runtime->poll().reader_disconnected, "ordinary request closure retired the reader");
+    reader.reset();
+    require(fixture.m_runtime->poll().reader_disconnected, "loss of the reader was not observed between requests");
+    require(!fixture.m_runtime->poll().reader_disconnected, "reader loss was reported twice");
 
     require(fixture.m_runtime->write_control("resident-session-marker\n"), "retained ACP client write");
     const auto deadline = Clock::now() + std::chrono::seconds(2);
